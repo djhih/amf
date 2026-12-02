@@ -86,6 +86,7 @@ type Configuration struct {
 	NgapPort               int               `yaml:"ngapPort,omitempty" valid:"optional,port"`
 	Sbi                    *Sbi              `yaml:"sbi,omitempty" valid:"required"`
 	Metrics                *Metrics          `yaml:"metrics,omitempty" valid:"optional"`
+	Ursp                   *Ursp             `yaml:"ursp,omitempty" valid:"optional"`
 	ServiceNameList        []string          `yaml:"serviceNameList,omitempty" valid:"required"`
 	ServedGumaiList        []models.Guami    `yaml:"servedGuamiList,omitempty" valid:"required"`
 	SupportTAIList         []models.Tai      `yaml:"supportTaiList,omitempty" valid:"required"`
@@ -326,6 +327,21 @@ func (c *Configuration) validate() (bool, error) {
 	}
 
 	return true, nil
+}
+
+type Ursp struct {
+	Enabled bool `yaml:"enabled" valid:"type(bool)"`
+}
+
+// GetUrspEnabled returns false when the optional URSP configuration is absent.
+func (c *Config) GetUrspEnabled() bool {
+	if c == nil {
+		return false
+	}
+	c.RLock()
+	defer c.RUnlock()
+
+	return c.Configuration != nil && c.Configuration.Ursp != nil && c.Configuration.Ursp.Enabled
 }
 
 type Metrics struct {
