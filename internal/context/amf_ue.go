@@ -130,6 +130,8 @@ type AmfUe struct {
 	AmPolicyUri                  string
 	AmPolicyAssociation          *models.Pcf_AMPolCtrl_PolicyAssociation
 	RequestTriggerLocationChange bool // true if AmPolicyAssociation.Trigger contains RequestTrigger_LOC_CH
+	// Independent local UE Policy state; lifecycle entry points do not use it yet.
+	uePolicyAssociation UePolicyAssociationContext
 	/* UeContextForHandover */
 	HandoverNotifyUri string
 	/* N1N2Message */
