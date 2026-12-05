@@ -2,7 +2,9 @@ package consumer
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -11,6 +13,7 @@ import (
 	"github.com/h2non/gock"
 	"github.com/stretchr/testify/require"
 
+	amf_context "github.com/free5gc/amf/internal/context"
 	"github.com/free5gc/amf/pkg/factory"
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
@@ -188,4 +191,28 @@ func TestUePolicyDiscoveryOAuthTokenCancellation(t *testing.T) {
 		require.Equal(t, 1, tokenCalls)
 		require.Zero(t, discoveryCalls)
 	})
+}
+
+func TestUePolicyAssociationTokenFailures(t *testing.T) {
+	for _, body := range []string{
+		"null", "{}", `{"access_token":" "}`, "malformed", strings.Repeat("x", uePolicyResponseLimit+1),
+	} {
+		t.Run(fmt.Sprintf("bytes=%d/%s", len(body), body[:min(len(body), 12)]), func(t *testing.T) {
+			var calls atomic.Int32
+			c := uePolicyTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != uePolicyTestTokenPath {
+					t.Error("PCF called after token failure")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				uePolicyWriteBody(t, w, []byte(body))
+			})
+			c.Context().OAuth2Required.Store(true)
+			out := c.UEPolicyControlCreate(t.Context(), uePolicyAssociationPCF(c), uePolicyAssociationRequest(t))
+			require.Error(t, out.Err)
+			require.Equal(t, amf_context.UePolicyCreateFailed, out.Result.Outcome)
+			require.EqualValues(t, 1, calls.Load())
+			require.NotContains(t, out.Err.Error(), uePolicyTestSupi)
+		})
+	}
 }

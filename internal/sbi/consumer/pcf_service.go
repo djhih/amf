@@ -19,6 +19,9 @@ type npcfService struct {
 	AMPolicyMu sync.RWMutex
 
 	AMPolicyClients map[string]*Npcf_AMPolicy.APIClient
+
+	uePolicyMu      sync.RWMutex
+	uePolicyClients map[string]*uePolicyClient
 }
 
 func (s *npcfService) getAMPolicyClient(uri string) *Npcf_AMPolicy.APIClient {

@@ -66,6 +66,7 @@ func NewConsumer(amf ConsumerAmf) (*Consumer, error) {
 	c.npcfService = &npcfService{
 		consumer:        c,
 		AMPolicyClients: make(map[string]*Npcf_AMPolicy.APIClient),
+		uePolicyClients: make(map[string]*uePolicyClient),
 	}
 
 	c.nssfService = &nssfService{
