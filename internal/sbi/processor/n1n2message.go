@@ -1,8 +1,12 @@
 package processor
 
 import (
+	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -11,12 +15,15 @@ import (
 	"github.com/free5gc/amf/internal/logger"
 	ngap_message "github.com/free5gc/amf/internal/ngap/message"
 	callback "github.com/free5gc/amf/internal/sbi/processor/notifier"
+	"github.com/free5gc/amf/pkg/factory"
 	"github.com/free5gc/nas/ie"
 	"github.com/free5gc/ngap/aper"
 	ngapType "github.com/free5gc/ngap/ie"
 	"github.com/free5gc/openapi/mediatype/multipart"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/util/metrics/sbi"
+	"github.com/free5gc/util/serviceuri"
+	"github.com/free5gc/util/validator"
 )
 
 func relatedContentBytes(content *multipart.RelatedContent) []byte {
@@ -539,14 +546,95 @@ func (p *Processor) HandleN1N2MessageSubscribeRequest(c *gin.Context,
 ) {
 	ueContextID := c.Param("ueContextId")
 
+	// Resolve the advertised address before allocating a subscription. Never use
+	// request Host/Forwarded headers or the subscriber's callback as our address.
+	root, err := n1n2SubscriptionAPIRoot()
+	if err != nil {
+		problem := models.ProblemDetails{Status: http.StatusInternalServerError, Cause: "SYSTEM_FAILURE"}
+		// Preserve the existing missing-UE response even with a bad local address.
+		if _, exists := context.GetSelf().AmfUeFindByUeContextID(ueContextID); !exists {
+			problem.Status, problem.Cause = http.StatusNotFound, "CONTEXT_NOT_FOUND"
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+		c.Header("Content-Type", "application/problem+json")
+		c.JSON(int(problem.Status), problem)
+		return
+	}
+
 	ueN1N2InfoSubscriptionCreatedData, problemDetails := p.
 		N1N2MessageSubscribeProcedure(ueContextID, ueN1N2InfoSubscriptionCreateData)
 	if problemDetails != nil {
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.Header("Content-Type", "application/problem+json")
 		c.JSON(int(problemDetails.Status), problemDetails)
 	} else {
+		location := strings.TrimRight(root, "/") + factory.AmfCommResUriPrefix + "/ue-contexts/" +
+			url.PathEscape(ueContextID) + "/n1-n2-messages/subscriptions/" +
+			url.PathEscape(ueN1N2InfoSubscriptionCreatedData.N1n2NotifySubscriptionId)
+		c.Header("Location", location)
 		c.JSON(http.StatusCreated, ueN1N2InfoSubscriptionCreatedData)
 	}
+}
+
+// Adapt our published management model to the existing discovery URI resolver.
+// The resolver preserves apiPrefix (including escapes) and handles IPv6/FQDN.
+func n1n2SubscriptionAPIRoot() (string, error) {
+	service := context.GetSelf().NfService[models.Nrf_NFMgmt_ServiceName_NAMF_COMM]
+	root, err := serviceuri.ResolveNFServiceURI(&models.Nrf_NFDisc_NFProfile{
+		NfServices: []models.Nrf_NFDisc_NFService{{
+			ServiceName: service.ServiceName, NfServiceStatus: service.NfServiceStatus,
+			Scheme: service.Scheme, Fqdn: service.Fqdn, IpEndPoints: service.IpEndPoints,
+			ApiPrefix: service.ApiPrefix,
+		}},
+	}, models.Nrf_NFMgmt_ServiceName_NAMF_COMM, serviceuri.Options{AllowLegacyAbsoluteAPIPrefix: true})
+	if err != nil {
+		if service.ServiceName != models.Nrf_NFMgmt_ServiceName_NAMF_COMM ||
+			service.NfServiceStatus != models.Nrf_NFMgmt_NFServiceStatus_REGISTERED ||
+			service.Scheme != models.UriScheme_HTTPS || service.Fqdn != "" || len(service.IpEndPoints) != 1 {
+			return "", err
+		}
+		// Discovery requires an FQDN for HTTPS; advertising our configured TLS IP
+		// endpoint must not introduce that restriction into existing subscriptions.
+		ep := service.IpEndPoints[0]
+		if validator.ValidateIpEndPoint(ep.Ipv4Address, ep.Ipv6Address, ep.Port) != nil ||
+			validator.ValidateApiPrefix(service.ApiPrefix) != nil || (ep.Ipv4Address == "" && ep.Ipv6Address == "") {
+			return "", err
+		}
+		port := ep.Port
+		if port == 0 {
+			port = 443
+		}
+		root = "https://" + net.JoinHostPort(ep.Ipv4Address+ep.Ipv6Address, strconv.Itoa(int(port))) +
+			strings.TrimRight(service.ApiPrefix, "/")
+	}
+	// The resolver's legacy absolute-prefix path does not validate TCP ports.
+	// Validate every successful path, without serializing or changing the URI.
+	if !validN1N2SubscriptionAPIRoot(root) {
+		return "", errors.New("invalid N1N2 subscription API root")
+	}
+	return root, nil
+}
+
+// Keep authority/port semantics consistent with UE policy discovery, without
+// coupling this generic Processor operation to a Consumer implementation.
+func validN1N2SubscriptionAPIRoot(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
+		return false
+	}
+	host := u.Hostname()
+	if strings.Contains(host, ":") || strings.HasPrefix(u.Host, "[") {
+		if !strings.HasPrefix(u.Host, "[") || !strings.Contains(host, ":") || net.ParseIP(host) == nil {
+			return false
+		}
+	}
+	if port := u.Port(); port != "" {
+		number, parseErr := strconv.ParseUint(port, 10, 16)
+		return parseErr == nil && number != 0
+	}
+	// Only omitted ports use scheme defaults; an explicit empty port is invalid.
+	return !strings.HasSuffix(u.Host, ":")
 }
 
 func (p *Processor) N1N2MessageSubscribeProcedure(ueContextID string,
@@ -593,6 +681,7 @@ func (p *Processor) HandleN1N2MessageUnSubscribeRequest(c *gin.Context) {
 	problemDetails := p.N1N2MessageUnSubscribeProcedure(ueContextID, subscriptionID)
 	if problemDetails != nil {
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.Header("Content-Type", "application/problem+json")
 		c.JSON(int(problemDetails.Status), problemDetails)
 	} else {
 		c.Status(http.StatusNoContent)
@@ -615,6 +704,15 @@ func (p *Processor) N1N2MessageUnSubscribeProcedure(ueContextID string, subscrip
 	ue.Lock.Lock()
 	defer ue.Lock.Unlock()
 
-	ue.N1N2MessageSubscription.Delete(subscriptionID)
+	// IDs issued by this UE's generator are canonical decimals in [1, 2^31-1].
+	// Do not allow aliases such as +1 or 01 to address a different URI's resource.
+	id, err := strconv.ParseInt(subscriptionID, 10, 64)
+	if err != nil || id < 1 || id > 2147483647 || strconv.FormatInt(id, 10) != subscriptionID {
+		return &models.ProblemDetails{Status: http.StatusNotFound, Cause: "SUBSCRIPTION_NOT_FOUND"}
+	}
+	if _, loaded := ue.N1N2MessageSubscription.LoadAndDelete(id); !loaded {
+		return &models.ProblemDetails{Status: http.StatusNotFound, Cause: "SUBSCRIPTION_NOT_FOUND"}
+	}
+	ue.N1N2MessageSubscribeIDGenerator.FreeID(id)
 	return nil
 }
