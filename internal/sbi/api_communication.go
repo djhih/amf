@@ -1,6 +1,7 @@
 package sbi
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -387,8 +388,6 @@ func (s *Server) HTTPN1N2MessageUnSubscribe(c *gin.Context) {
 
 func (s *Server) HTTPN1N2MessageTransfer(c *gin.Context) {
 	var n1n2MessageTransferRequest models.N1N2MessageTransferRequestBody
-	n1n2MessageTransferRequest.JsonData = new(models.Amf_Comm_N1N2MessageTransferReqData)
-
 	requestBody, err := c.GetRawData()
 	if err != nil {
 		problemDetail := models.ProblemDetails{
@@ -403,17 +402,7 @@ func (s *Server) HTTPN1N2MessageTransfer(c *gin.Context) {
 		return
 	}
 
-	contentType := c.GetHeader("Content-Type")
-	str := strings.Split(contentType, ";")
-	switch str[0] {
-	case applicationjson:
-		err = fmt.Errorf("N1 and N2 datas are both Empty in N1N2MessgeTransfer")
-	case multipartrelate:
-		err = openapi.Deserialize(&n1n2MessageTransferRequest, requestBody, contentType)
-	default:
-		err = fmt.Errorf("wrong content type")
-	}
-
+	n1n2MessageTransferRequest, err = decodeN1N2Transfer(requestBody, c.GetHeader("Content-Type"))
 	if err != nil {
 		problemDetail := fmt.Sprintf("Failed to deserialize request body: %v", err)
 		rsp := models.ProblemDetails{
@@ -421,6 +410,9 @@ func (s *Server) HTTPN1N2MessageTransfer(c *gin.Context) {
 			Status: http.StatusBadRequest,
 			Detail: "Failed to deserialize request body",
 			Cause:  "INVALID_MSG_FORMAT",
+		}
+		if errors.Is(err, errN1N2Mandatory) {
+			rsp.Cause = "MANDATORY_IE_MISSING"
 		}
 		logger.CommLog.Errorln(problemDetail)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, rsp.Cause)

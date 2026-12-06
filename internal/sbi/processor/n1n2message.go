@@ -50,13 +50,21 @@ func (p *Processor) HandleN1N2MessageTransferRequest(c *gin.Context,
 	logger.ProducerLog.Infof("Handle N1N2 Message Transfer Request")
 
 	ueContextID := c.Param("ueContextId")
-	reqUri := c.Param("reqUri")
+	reqUri, err := n1n2TransferURI(ueContextID, "")
+	if err != nil {
+		c.Header("Content-Type", "application/problem+json")
+		problem := models.ProblemDetails{Status: http.StatusInternalServerError, Cause: "SYSTEM_FAILURE"}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+		c.JSON(int(problem.Status), problem)
+		return
+	}
 
 	n1n2MessageTransferRspData, locationHeader, problemDetails, transferErr := p.N1N2MessageTransferProcedure(
 		ueContextID, reqUri, n1n2MessageTransferRequest)
 
 	if problemDetails != nil {
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.Header("Content-Type", "application/problem+json")
 		c.JSON(int(problemDetails.Status), problemDetails)
 		return
 	} else if transferErr != nil {
@@ -92,6 +100,7 @@ func (p *Processor) HandleN1N2MessageTransferRequest(c *gin.Context,
 //   - problemDetails: if AMF reject the request due to application error, e.g. UE context not found.
 //   - TransferErr: if AMF reject the request due to procedure error, e.g. UE has an ongoing procedure.
 //
+// reqUri is the trusted absolute collection URI supplied by the HTTP handler.
 // see TS 29.518 6.1.3.5.3.1 for more details.
 func (p *Processor) N1N2MessageTransferProcedure(ueContextID string, reqUri string,
 	n1n2MessageTransferRequest models.N1N2MessageTransferRequestBody) (
@@ -388,7 +397,7 @@ func (p *Processor) N1N2MessageTransferProcedure(ueContextID string, reqUri stri
 	} else {
 		n1n2MessageID = n1n2MessageIDTmp
 	}
-	locationHeader = context.GetSelf().GetIPv4Uri() + reqUri + "/" + strconv.Itoa(int(n1n2MessageID))
+	locationHeader = reqUri + "/" + strconv.FormatInt(n1n2MessageID, 10)
 
 	// Case A (UE is CM-IDLE in 3GPP access and the associated access type is 3GPP access)
 	// in subclause 5.2.2.3.1.2 of TS29518
@@ -497,11 +506,19 @@ func (p *Processor) HandleN1N2MessageTransferStatusRequest(c *gin.Context) {
 	logger.CommLog.Info("Handle N1N2Message Transfer Status Request")
 
 	ueContextID := c.Param("ueContextId")
-	reqUri := c.Param("reqUri")
+	reqUri, err := n1n2TransferURI(ueContextID, c.Param("n1N2MessageId"))
+	if err != nil {
+		c.Header("Content-Type", "application/problem+json")
+		problem := models.ProblemDetails{Status: http.StatusInternalServerError, Cause: "SYSTEM_FAILURE"}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+		c.JSON(int(problem.Status), problem)
+		return
+	}
 
 	status, problemDetails := p.N1N2MessageTransferStatusProcedure(ueContextID, reqUri)
 	if problemDetails != nil {
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.Header("Content-Type", "application/problem+json")
 		c.JSON(int(problemDetails.Status), problemDetails)
 	} else {
 		c.JSON(http.StatusOK, status)
@@ -527,7 +544,7 @@ func (p *Processor) N1N2MessageTransferStatusProcedure(ueContextID string,
 	ue.Lock.Lock()
 	defer ue.Lock.Unlock()
 
-	resourceUri := amfSelf.GetIPv4Uri() + reqUri
+	resourceUri := reqUri
 	n1n2Message := ue.N1N2Message
 	if n1n2Message == nil || n1n2Message.ResourceUri != resourceUri {
 		problemDetails := &models.ProblemDetails{
@@ -538,6 +555,21 @@ func (p *Processor) N1N2MessageTransferStatusProcedure(ueContextID string,
 	}
 
 	return n1n2Message.Status, nil
+}
+
+// Build both Location and status lookup identity from the published API root.
+// Callers resolve this before entering the transfer procedure (and allocating IDs).
+func n1n2TransferURI(ueContextID, messageID string) (string, error) {
+	root, err := n1n2SubscriptionAPIRoot()
+	if err != nil {
+		return "", err
+	}
+	uri := strings.TrimRight(root, "/") + factory.AmfCommResUriPrefix + "/ue-contexts/" +
+		url.PathEscape(ueContextID) + "/n1-n2-messages"
+	if messageID != "" {
+		uri += "/" + url.PathEscape(messageID)
+	}
+	return uri, nil
 }
 
 // TS 29.518 5.2.2.3.3
