@@ -89,6 +89,8 @@ type RanUe struct {
 	/* an N2 release was requested with a UE Context Release Command and the
 	   UE Context Release Complete is still outstanding */
 	ReleasePending bool
+	// Monotonic for this RAN connection, safe for concurrent SBI admission.
+	uePolicyDeliveryBlocked atomic.Bool
 
 	/* number of Initial Context Setup Requests sent on this connection whose
 	   Response or Failure has not been received yet */
@@ -408,3 +410,8 @@ func ipAddressToString(address *ie.TransportLayerAddress) (ipv4, ipv6 string) {
 	}
 	return "", ""
 }
+
+// BlockUEPolicyDelivery fences a connection once release has been requested.
+// A new RAN connection uses a new RanUe; release completion cannot reopen it.
+func (ranUe *RanUe) BlockUEPolicyDelivery()        { ranUe.uePolicyDeliveryBlocked.Store(true) }
+func (ranUe *RanUe) UEPolicyDeliveryBlocked() bool { return ranUe.uePolicyDeliveryBlocked.Load() }

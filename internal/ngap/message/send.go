@@ -254,9 +254,11 @@ func SendUEContextReleaseCommand(ue *context.RanUe, action context.RelAction, ca
 		return
 	}
 	ue.ReleaseAction = action
+	ue.BlockUEPolicyDelivery()
 	ue.ReleasePending = true
 	amfUe := ue.GetAmfUe()
 	if amfUe != nil && ue.Ran != nil {
+		amfUe.UePolicyConnectionChanged(ue.Ran.AnType)
 		amfUe.ReleaseCause[ue.Ran.AnType] = &context.CauseAll{
 			NgapCause: &models.NgApCause{
 				Group: int32(causePresent),

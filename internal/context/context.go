@@ -55,6 +55,11 @@ type NFContext interface {
 var _ NFContext = &AMFContext{}
 
 type AMFContext struct {
+	uePolicyRegistrationMu       sync.RWMutex
+	uePolicyRegistrationObserver UePolicyRegistrationObserver
+	uePolicyOwnerMu              sync.Mutex
+	uePolicyOwnerEpoch           uint64
+	uePolicyOwnerObserver        UePolicyOwnerObserver
 	EventSubscriptionIDGenerator *idgenerator.IDGenerator
 	EventSubscriptions           sync.Map
 	UePool                       sync.Map                // map[supi]*AmfUe
@@ -366,8 +371,30 @@ func (context *AMFContext) DeleteEventSubscription(subscriptionID string) {
 }
 
 func (context *AMFContext) AddAmfUeToUePool(ue *AmfUe, supi string) {
+	context.uePolicyOwnerMu.Lock()
+	defer context.uePolicyOwnerMu.Unlock()
+	if ue.servingAMF == nil {
+		ue.servingAMF = context
+	}
 	if len(supi) == 0 {
 		logger.CtxLog.Errorf("Supi is nil")
+	}
+	if previous, ok := context.UePool.Load(supi); ok && previous != ue {
+		context.retireUePolicyOwnerLocked(previous.(*AmfUe), supi)
+	}
+	if ue.uePolicyOwnerEpoch != 0 && ue.uePolicyOwnerSupi != supi {
+		// A published owner's identity cannot be rebound for policy admission.
+		context.retireUePolicyOwnerLocked(ue, ue.uePolicyOwnerSupi)
+	}
+	if ue.uePolicyOwnerEpoch == 0 {
+		if context.uePolicyOwnerEpoch == ^uint64(0) {
+			// Fail closed for policy admission; ordinary UE Pool behavior is unchanged.
+			context.retireUePolicyOwnerLocked(ue, supi)
+		} else {
+			context.uePolicyOwnerEpoch++
+			ue.uePolicyOwnerEpoch = context.uePolicyOwnerEpoch
+			ue.uePolicyOwnerSupi = supi
+		}
 	}
 	ue.Supi = supi
 	context.UePool.Store(ue.Supi, ue)
@@ -376,6 +403,7 @@ func (context *AMFContext) AddAmfUeToUePool(ue *AmfUe, supi string) {
 func (context *AMFContext) NewAmfUe(supi string) *AmfUe {
 	ue := AmfUe{}
 	ue.init()
+	ue.servingAMF = context
 
 	if supi != "" {
 		context.AddAmfUeToUePool(&ue, supi)
@@ -579,8 +607,29 @@ func (context *AMFContext) InitNFService(serivceName []string, version string) {
 	}
 }
 
-// Reset AMF Context
-func (context *AMFContext) Reset() {
+// Reset requires a quiescent UE policy coordinator: call Shutdown and handle its
+// result before Reset. Rejection changes neither the Pool nor NF identity. The
+// caller must also quiesce other NF/GMM activity; this is not concurrent NF reset.
+// The observer is retained, so its stopped coordinator cannot admit new work.
+func (context *AMFContext) Reset() error {
+	context.uePolicyOwnerMu.Lock()
+	defer context.uePolicyOwnerMu.Unlock()
+	if context.uePolicyOwnerObserver != nil {
+		if err := context.uePolicyOwnerObserver.UePolicyResetReady(); err != nil {
+			return err
+		}
+		// Also reject resources not tracked by the observer (e.g. a local context
+		// created before it was installed). No mutation precedes these checks.
+		pending := false
+		context.UePool.Range(func(_, value interface{}) bool {
+			state := value.(*AmfUe).UePolicyAssociationSnapshot().State
+			pending = state != UePolicyIdle && state != UePolicyClosed
+			return !pending
+		})
+		if pending {
+			return ErrUePolicyResetBusy
+		}
+	}
 	context.AmfRanPool.Range(func(key, value interface{}) bool {
 		context.UePool.Delete(key)
 		return true
@@ -593,7 +642,9 @@ func (context *AMFContext) Reset() {
 		return true
 	})
 	context.UePool.Range(func(key, value interface{}) bool {
-		context.UePool.Delete(key)
+		ue := value.(*AmfUe)
+		context.retireUePolicyOwnerLocked(ue, key.(string))
+		context.UePool.CompareAndDelete(key, ue)
 		return true
 	})
 	context.EventSubscriptions.Range(func(key, value interface{}) bool {
@@ -619,6 +670,7 @@ func (context *AMFContext) Reset() {
 
 	context.NrfNfInstanceID = ""
 	context.OAuth2Required.Store(false)
+	return nil
 }
 
 // Create new AMF context

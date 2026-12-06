@@ -56,7 +56,9 @@ func PurgeAmfUeSubscriberData(ue *context.AmfUe) {
 }
 
 func AttachRanUeToAmfUeAndReleaseOldIfAny(amfUe *context.AmfUe, ranUe *context.RanUe) {
+	abort := amfUe.UePolicyRegistrationAbortToken(ranUe.Ran.AnType)
 	if oldRanUe := linkNewRanUe(amfUe, ranUe); oldRanUe != nil {
+		amfUe.AbortUePolicyRegistrationAfterAccessFailure(ranUe.Ran.AnType, abort)
 		oldRanUe.Log.Infof("Implicit Deregistration - RanUeNgapID[%d]", oldRanUe.RanUeNgapId)
 		oldRanUe.DetachAmfUe()
 		causeGroup := ngap_message.CauseChoiceRadioNetwork
@@ -92,10 +94,7 @@ func linkNewRanUe(amfUe *context.AmfUe, ranUe *context.RanUe) *context.RanUe {
 	}
 	amfUe.AttachRanUeLocked(ranUe)
 	if oldRanUe != nil {
-		if amfUe.HasT3550() {
-			amfUe.State[ranUe.Ran.AnType].Set(context.Registered)
-		}
-		StopAll5GSMMTimers(amfUe)
+		Stop5GSMMTimersForAccessFailure(amfUe)
 	}
 	return oldRanUe
 }
@@ -103,7 +102,11 @@ func linkNewRanUe(amfUe *context.AmfUe, ranUe *context.RanUe) *context.RanUe {
 func AttachRanUeToAmfUeAndReleaseOldHandover(amfUe *context.AmfUe, sourceRanUe, targetRanUe *context.RanUe) {
 	logger.GmmLog.Debugln("In AttachRanUeToAmfUeAndReleaseOldHandover")
 
+	abort := amfUe.UePolicyRegistrationAbortToken(targetRanUe.Ran.AnType)
 	linkHandoverTarget(amfUe, sourceRanUe, targetRanUe)
+	if sourceRanUe != nil {
+		amfUe.AbortUePolicyRegistrationAfterAccessFailure(targetRanUe.Ran.AnType, abort)
+	}
 	if sourceRanUe != nil {
 		sourceRanUe.DetachAmfUe()
 		causeGroup := ngap_message.CauseChoiceRadioNetwork
@@ -130,10 +133,7 @@ func linkHandoverTarget(amfUe *context.AmfUe, sourceRanUe, targetRanUe *context.
 
 	amfUe.AttachRanUeLocked(targetRanUe)
 	if sourceRanUe != nil {
-		if amfUe.HasT3550() {
-			amfUe.State[targetRanUe.Ran.AnType].Set(context.Registered)
-		}
-		StopAll5GSMMTimers(amfUe)
+		Stop5GSMMTimersForAccessFailure(amfUe)
 	}
 }
 

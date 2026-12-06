@@ -56,6 +56,12 @@ const (
 type AmfUe struct {
 	/* the AMF which serving this AmfUe now */
 	servingAMF *AMFContext // never nil
+	// Guarded by the serving AMF's uePolicyOwnerMu, independently of UE/NAS locks.
+	uePolicyOwnerEpoch   uint64
+	uePolicyOwnerRetired bool
+	uePolicyOwnerSupi    string
+	uePolicyRegistration uePolicyRegistration
+	uePolicyCallback     uePolicyCallback
 
 	/* Gmm State */
 	State map[models.AccessType]*fsm.State
@@ -434,6 +440,11 @@ func (ue *AmfUe) CmIdle(anType models.AccessType) bool {
 }
 
 func (ue *AmfUe) Remove() {
+	amf := ue.servingAMF
+	if amf == nil {
+		amf = GetSelf()
+	}
+	amf.RetireUePolicyOwner(ue, ue.Supi)
 	ue.StopT3513()
 	ue.StopT3565()
 	ue.StopT3560()
@@ -483,7 +494,7 @@ func (ue *AmfUe) Remove() {
 	if len(ue.Supi) > 0 {
 		// Only this context's own entry: a context that has authenticated a SUPI without being
 		// stored under it (e.g. one with AuthenticatingFor set) must not remove the stored context.
-		GetSelf().UePool.CompareAndDelete(ue.Supi, ue)
+		amf.removeUePolicyOwnerFromPool(ue, ue.Supi)
 	}
 	ue.DeleteAllSmContexts()
 
@@ -499,8 +510,9 @@ func (ue *AmfUe) DetachRanUe(anType models.AccessType, ranUe *RanUe) {
 	}
 
 	ue.RanUeMu.Lock()
-	defer ue.RanUeMu.Unlock()
 	ue.detachRanUe(anType, ranUe)
+	ue.RanUeMu.Unlock()
+	ue.UePolicyConnectionChanged(anType)
 }
 
 func (ue *AmfUe) detachRanUe(anType models.AccessType, ranUe *RanUe) {
@@ -906,7 +918,8 @@ func (ue *AmfUe) ClearRegistrationRequestData(accessType models.AccessType) {
 	ue.RegistrationAcceptForNon3GPPAccess = nil
 	ue.SetRegistrationAcceptResend(nil)
 	if ranUe := ue.GetRanUe(accessType); ranUe != nil {
-		ranUe.UeContextRequest = factory.AmfConfig.Configuration.DefaultUECtxReq
+		cfg := factory.AmfConfig
+		ranUe.UeContextRequest = cfg != nil && cfg.Configuration != nil && cfg.Configuration.DefaultUECtxReq
 	}
 	ue.RetransmissionOfInitialNASMsg = false
 	ue.onGoingMu.Lock()

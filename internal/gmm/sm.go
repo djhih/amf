@@ -22,6 +22,7 @@ func DeRegistered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case fsm.EntryEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
 		accessType := args[ArgAccessType].(models.AccessType)
+		amfUe.LoseUePolicyRegistrationAccess(accessType)
 		amfUe.ClearRegistrationRequestData(accessType)
 		amfUe.GmmLog.Debugln("EntryEvent at GMM State[DeRegistered]")
 	case GmmMessageEvent:
@@ -530,6 +531,7 @@ func DeregisteredInitiated(state *fsm.State, event fsm.EventType, args fsm.ArgsT
 	case fsm.EntryEvent:
 		business_metrics.IncrGmmStateGauge(string(accessType), string(state.Current()))
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
+		amfUe.LoseUePolicyRegistrationAccess(args[ArgAccessType].(models.AccessType))
 		gmmMessage, ok := args[ArgNASMessage].(*nas_message.DeregReqUEOrig)
 		if !ok {
 			amfUe.GmmLog.Errorf("expected deregistration request, got %T", args[ArgNASMessage])

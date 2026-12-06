@@ -15,6 +15,14 @@ import (
 func (s *Server) getNotificationRoutes() []Route {
 	return []Route{
 		{
+			Name: "UePolicyUpdate", Method: http.MethodPost,
+			Pattern: "/ue-policy/:binding/update", APIFunc: s.HTTPUePolicyUpdate,
+		},
+		{
+			Name: "UePolicyTerminate", Method: http.MethodPost,
+			Pattern: "/ue-policy/:binding/terminate", APIFunc: s.HTTPUePolicyTerminate,
+		},
+		{
 			Name:    "AmPolicyControlUpdateNotifyUpdate",
 			Method:  http.MethodPost,
 			Pattern: "/am-policy/:polAssoId/update",

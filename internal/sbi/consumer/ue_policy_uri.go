@@ -100,3 +100,11 @@ func validateUePolicyAssociationURI(
 	}
 	return amf_context.UePolicyAssociationRef{ID: id, URI: u.String()}, nil
 }
+
+// ValidateUePolicyAssociationRef shares the consumer's canonical resource checks
+// with the association callback boundary; it performs no I/O or state changes.
+func ValidateUePolicyAssociationRef(pcf amf_context.UePolicyPCF,
+	ref amf_context.UePolicyAssociationRef,
+) (amf_context.UePolicyAssociationRef, error) {
+	return validateUePolicyAssociationURI(pcf, ref)
+}

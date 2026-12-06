@@ -105,9 +105,16 @@ func HandleNAS(ranUe *amf_context.RanUe, procedureCode int64, nasPdu []byte, ini
 
 	isNasMsgRcv = true
 
+	policyRevision := amfUe.UePolicyRegistrationRevision(ranUe.Ran.AnType)
 	if errDispatch := Dispatch(amfUe, ranUe.Ran.AnType, procedureCode, msg); errDispatch != nil {
 		amfUe.NASLog.Errorf("Handle NAS Error: %v", errDispatch)
 		isNasMsgRcv = false
+	} else if integrityProtected && !amfUe.MacFailed && amfUe.SecurityContextIsValid() {
+		switch msg.(type) {
+		case *message.SvcReq, *message.ULNASTransport:
+			amfUe.CompleteUePolicyRegistration(ranUe.Ran.AnType,
+				policyRevision, true)
+		}
 	}
 }
 

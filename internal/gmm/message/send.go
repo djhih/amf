@@ -714,6 +714,7 @@ func SendRegistrationAccept(
 		return
 	}
 
+	policyRevision := amfUe.AcceptUePolicyRegistration(anType)
 	isNasMsgSent = true
 	if anType == models.AccessType_NON_3_GPP_ACCESS {
 		amfUe.RegistrationAcceptForNon3GPPAccess = nasMsg
@@ -728,8 +729,7 @@ func SendRegistrationAccept(
 				// procedure, enter 5GMM-REGISTERED and do not resend the Registration Accept
 				if abort() {
 					amfUe.GmmLog.Warnf("[NAS] UE Context released, abort retransmission of Registration Accept")
-					amfUe.State[anType].Set(context.Registered)
-					amfUe.ClearRegistrationRequestData(anType)
+					amfUe.EndUePolicyRegistration(anType, policyRevision)
 				}
 			} else {
 				amfUe.GmmLog.Warnf("T3550 expires, retransmit Registration Accept (retry: %d)", expireTimes)
@@ -750,8 +750,7 @@ func SendRegistrationAccept(
 		}, func() {
 			amfUe.GmmLog.Warnf("T3550 Expires %d times, abort retransmission of Registration Accept", cfg.MaxRetryTimes)
 			// TS 24.501 5.5.1.2.8 case c, 5.5.1.3.8 case c
-			amfUe.State[anType].Set(context.Registered)
-			amfUe.ClearRegistrationRequestData(anType)
+			amfUe.EndUePolicyRegistration(anType, policyRevision)
 		})
 	} else {
 		// No timer holds the accept: a REGISTRATION REQUEST that does not differ has it resent (TS 24.501

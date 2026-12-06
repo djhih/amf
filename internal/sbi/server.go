@@ -2,8 +2,10 @@ package sbi
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"runtime/debug"
 	"sync"
@@ -140,8 +142,18 @@ func newRouter(s *Server) *gin.Engine {
 }
 
 func (s *Server) Run(traceCtx context.Context, wg *sync.WaitGroup) error {
+	if s.Config().GetSbiScheme() == "https" {
+		if _, certErr := tls.LoadX509KeyPair(s.Config().GetCertPemPath(), s.Config().GetCertKeyPath()); certErr != nil {
+			return certErr
+		}
+	}
+	listenConfig := net.ListenConfig{}
+	listener, err := listenConfig.Listen(traceCtx, "tcp", s.httpServer.Addr)
+	if err != nil {
+		return err
+	}
 	wg.Add(1)
-	go s.startServer(wg)
+	go s.startServer(wg, listener)
 
 	return nil
 }
@@ -159,7 +171,9 @@ func (s *Server) Stop() {
 	}
 }
 
-func (s *Server) startServer(wg *sync.WaitGroup) {
+func (s *Server) startServer(wg *sync.WaitGroup, listener net.Listener) {
+	//nolint:errcheck // Serve normally closes it; this also covers panic/unsupported-scheme exits.
+	defer listener.Close()
 	defer func() {
 		if p := recover(); p != nil {
 			// Print stack for panic to log. Fatalf() will let program exit.
@@ -176,9 +190,9 @@ func (s *Server) startServer(wg *sync.WaitGroup) {
 	scheme := cfg.GetSbiScheme()
 	switch scheme {
 	case "http":
-		err = s.httpServer.ListenAndServe()
+		err = s.httpServer.Serve(listener)
 	case "https":
-		err = s.httpServer.ListenAndServeTLS(
+		err = s.httpServer.ServeTLS(listener,
 			cfg.GetCertPemPath(),
 			cfg.GetCertKeyPath())
 	default:

@@ -38,8 +38,9 @@ type subscriptionTestApp struct {
 	processor *processor.Processor
 }
 
-func (a *subscriptionTestApp) Config() *factory.Config         { return a.config }
-func (a *subscriptionTestApp) Processor() *processor.Processor { return a.processor }
+func (a *subscriptionTestApp) Context() *amf_context.AMFContext { return amf_context.GetSelf() }
+func (a *subscriptionTestApp) Config() *factory.Config          { return a.config }
+func (a *subscriptionTestApp) Processor() *processor.Processor  { return a.processor }
 
 type subscriptionFixture struct {
 	server    *httptest.Server

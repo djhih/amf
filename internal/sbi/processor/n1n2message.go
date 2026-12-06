@@ -202,6 +202,20 @@ func (p *Processor) N1N2MessageTransferProcedure(ueContextID string, reqUri stri
 	}
 
 	onGoing := ue.OnGoing(anType)
+	// Generic UPDP admission does not depend on the URSP switch or Association
+	// state. Idle Registered UEs still proceed to the existing paging branch.
+	if requestData.N1MessageContainer != nil &&
+		requestData.N1MessageContainer.N1MessageClass == models.Amf_Comm_N1MessageClass_UPDP {
+		state := ue.State[anType]
+		ran := ue.GetRanUe(anType)
+		if onGoing.Procedure != context.OnGoingProcedureRegistration &&
+			onGoing.Procedure != context.OnGoingProcedureN2Handover &&
+			(state == nil || !state.Is(context.Registered) || (ran != nil && ran.UEPolicyDeliveryBlocked())) {
+			return nil, "", nil, &models.Amf_Comm_N1N2MessageTransferError{
+				Error: &models.ProblemDetails{Status: http.StatusGatewayTimeout, Cause: "UE_NOT_REACHABLE"},
+			}
+		}
+	}
 	// 4xx response cases
 	// TODO: Error Status 307, 403 in TS29.518 Table 6.1.3.5.3.1-3
 	switch onGoing.Procedure {
@@ -611,7 +625,10 @@ func (p *Processor) HandleN1N2MessageSubscribeRequest(c *gin.Context,
 // Adapt our published management model to the existing discovery URI resolver.
 // The resolver preserves apiPrefix (including escapes) and handles IPv6/FQDN.
 func n1n2SubscriptionAPIRoot() (string, error) {
-	service := context.GetSelf().NfService[models.Nrf_NFMgmt_ServiceName_NAMF_COMM]
+	return publishedAMFAPIRoot(context.GetSelf().NfService[models.Nrf_NFMgmt_ServiceName_NAMF_COMM])
+}
+
+func publishedAMFAPIRoot(service models.Nrf_NFMgmt_NFService) (string, error) {
 	root, err := serviceuri.ResolveNFServiceURI(&models.Nrf_NFDisc_NFProfile{
 		NfServices: []models.Nrf_NFDisc_NFService{{
 			ServiceName: service.ServiceName, NfServiceStatus: service.NfServiceStatus,
@@ -747,4 +764,14 @@ func (p *Processor) N1N2MessageUnSubscribeProcedure(ueContextID string, subscrip
 	}
 	ue.N1N2MessageSubscribeIDGenerator.FreeID(id)
 	return nil
+}
+
+// UePolicyCallbackRoot uses the same trusted advertised API root as the existing
+// Namf resource URIs; callback routes are siblings of namf-comm, not children.
+func UePolicyCallbackRoot(self *context.AMFContext) (string, error) {
+	root, err := publishedAMFAPIRoot(self.NfService[models.Nrf_NFMgmt_ServiceName_NAMF_COMM])
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(root, "/") + factory.AmfCallbackResUriPrefix, nil
 }

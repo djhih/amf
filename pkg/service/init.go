@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
@@ -20,6 +21,7 @@ import (
 	"github.com/free5gc/amf/internal/sbi/consumer"
 	"github.com/free5gc/amf/internal/sbi/processor"
 	callback "github.com/free5gc/amf/internal/sbi/processor/notifier"
+	"github.com/free5gc/amf/internal/uepolicy"
 	"github.com/free5gc/amf/pkg/app"
 	"github.com/free5gc/amf/pkg/factory"
 	"github.com/free5gc/openapi"
@@ -50,6 +52,7 @@ type AmfApp struct {
 	consumer      *consumer.Consumer
 	sbiServer     *sbi.Server
 	metricsServer *metrics.Server
+	uePolicy      *uepolicy.Coordinator
 }
 
 func NewApp(ctx context.Context, cfg *factory.Config, tlsKeyLogPath string) (*AmfApp, error) {
@@ -200,6 +203,17 @@ func (a *AmfApp) Start() {
 		return
 	}
 
+	// Bind SBI before accepting registrations: immediate PCF callbacks and Namf
+	// subscriptions must have a listening endpoint before Create is admitted.
+	if err := a.sbiServer.Run(context.Background(), &a.wg); err != nil {
+		logger.MainLog.Fatalf("Run SBI server failed: %v", err)
+	}
+	if err := a.startUePolicy(); err != nil {
+		logger.MainLog.Errorf("UE policy startup failed: %v", err)
+		a.CallServerStop()
+		return
+	}
+
 	// Initialize NGAP worker pool and scheduler
 	workerPoolSize := a.cfg.GetNgapWorkerPoolSize()
 	taskBufferSize := a.cfg.GetNgapTaskBufferSize()
@@ -230,9 +244,6 @@ func (a *AmfApp) Start() {
 
 	a.Consumer().StartHeartbeat(a.ctx, &a.wg)
 
-	if err := a.sbiServer.Run(context.Background(), &a.wg); err != nil {
-		logger.MainLog.Fatalf("Run SBI server failed: %+v", err)
-	}
 	a.WaitRoutineStopped()
 }
 
@@ -290,6 +301,7 @@ func (a *AmfApp) WaitRoutineStopped() {
 
 func (a *AmfApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating AMF...")
+	policyErr := a.shutdownUePolicy()
 	a.CallServerStop()
 
 	// TODO: forward registered UE contexts to target AMF in the same AMF set if there is one
@@ -312,11 +324,17 @@ func (a *AmfApp) terminateProcedure() {
 	ngap_service.Stop()
 
 	// notify SBI subscribers before deregistering so NRF still recognizes AMF as a valid OAuth client
-	callback.SendAmfStatusChangeNotify((string)(models.Amf_Comm_StatusChange_UNAVAILABLE), amfSelf.ServedGuamiList)
+	callback.SendAmfStatusChangeNotify(string(models.Amf_Comm_StatusChange_UNAVAILABLE), amfSelf.ServedGuamiList)
 
 	// no heartbeat PATCH or re-registration PUT may land after the deregistration
 	a.Consumer().WaitHeartbeatStopped()
 
+	if policyErr != nil {
+		// Keep identity/NRF registration available for outstanding cleanup. The app
+		// retains coordinator status; this MVP has no restart/persistence guarantee.
+		logger.MainLog.Error("AMF termination has unresolved UE policy cleanup; NRF deregistration skipped")
+		return
+	}
 	// deregister with NRF
 	problemDetails, err_deg := a.Consumer().SendDeregisterNFInstance()
 	if problemDetails != nil {
@@ -326,4 +344,41 @@ func (a *AmfApp) terminateProcedure() {
 	} else {
 		logger.MainLog.Infof("[AMF] Deregister from NRF successfully")
 	}
+}
+
+func (a *AmfApp) startUePolicy() error {
+	if !a.cfg.GetUrspEnabled() {
+		return nil
+	}
+	root, err := processor.UePolicyCallbackRoot(a.Context())
+	if err != nil {
+		return err
+	}
+	coordinator, err := uepolicy.New(a.Context(), a.cfg, a.Consumer(), uepolicy.Options{})
+	if err != nil {
+		return err
+	}
+	a.uePolicy = coordinator
+	a.Context().SetUePolicyRegistrationObserver(uepolicy.NewRegistrationDriver(coordinator, root))
+	a.wg.Add(1)
+	go func() { defer a.wg.Done(); <-coordinator.Done() }()
+	return nil
+}
+
+func (a *AmfApp) shutdownUePolicy() error {
+	if a.uePolicy == nil {
+		return nil
+	}
+	// A finite sequential upper budget includes all known cleanup records. Actual
+	// cleanup runs on the bounded worker pool, with each operation limited to 5s.
+	budget := 15*time.Second + time.Duration(len(a.uePolicy.Status()))*5*time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	err := a.uePolicy.Shutdown(ctx)
+	if err != nil {
+		logger.MainLog.Errorf("UE policy shutdown incomplete; retained owner records: %d", len(a.uePolicy.Status()))
+	} else {
+		a.Context().SetUePolicyRegistrationObserver(nil)
+	}
+	return err
 }

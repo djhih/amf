@@ -425,9 +425,7 @@ func HandleRegistrationRequest(ue *context.AmfUe, anType models.AccessType, proc
 		return fmt.Errorf("RanUe is nil")
 	}
 
-	ue.SetOnGoing(anType, &context.OnGoing{
-		Procedure: context.OnGoingProcedureRegistration,
-	})
+	ue.BeginUePolicyRegistrationProcedure(anType)
 
 	ue.DeferredDeregistrationRequest = nil
 	ue.StopT3513()
@@ -441,6 +439,7 @@ func HandleRegistrationRequest(ue *context.AmfUe, anType models.AccessType, proc
 	if decipherErr != nil {
 		return decipherErr
 	}
+	ue.CaptureUePolicyRegistrationRequest(anType, registrationRequest, !ue.MacFailed && ue.SecurityContextIsValid())
 	// TS 33.501 6.4.6 step 3: if the initial NAS message was protected but did not pass the integrity check
 	ue.RetransmissionOfInitialNASMsg = ue.MacFailed
 
@@ -820,6 +819,7 @@ func continueOnStoredContext(ue *context.AmfUe, anType models.AccessType) bool {
 	}
 	ue.GmmLog.Infoln("The UE authenticated; continue the registration on its stored UE context")
 
+	storedUe.BeginUePolicyRegistrationProcedure(anType)
 	// The 5G NAS security context that ue has taken into use, and the identities ue has obtained.
 	storedUe.SecurityContextAvailable = true
 	storedUe.MacFailed = false
@@ -852,12 +852,12 @@ func continueOnStoredContext(ue *context.AmfUe, anType models.AccessType) bool {
 	}
 	// The registration, as HandleRegistrationRequest stores it.
 	storedUe.RegistrationRequest = ue.RegistrationRequest
+	storedUe.SetUePolicyRegistrationRequest(anType, ue.UePolicyRegistrationRequest(anType))
 	storedUe.RegistrationType5GS = ue.RegistrationType5GS
 	storedUe.IdentityTypeUsedForRegistration = ue.IdentityTypeUsedForRegistration
 	storedUe.Location = ue.Location
 	storedUe.Tai = ue.Tai
 	storedUe.RatType = ue.RatType
-	storedUe.SetOnGoing(anType, &context.OnGoing{Procedure: context.OnGoingProcedureRegistration})
 	storedUe.StopT3513()
 	storedUe.StopT3565()
 	// The new 5G-GUTI (TS 33.501 6.12.3) is allocated when the REGISTRATION ACCEPT is sent, and the
@@ -2691,6 +2691,11 @@ func HandleRegistrationComplete(ue *context.AmfUe, accessType models.AccessType,
 	if context.GetSelf().T3550Cfg.Enable && !ue.StopT3550() {
 		return fmt.Errorf("unexpected Registration Complete: T3550 not running")
 	}
+	policyRevision := ue.UePolicyRegistrationRevision(accessType)
+	deferredDeregistration := ue.DeferredDeregistrationRequest != nil
+	if deferredDeregistration {
+		ue.LoseUePolicyRegistrationAccess(accessType)
+	}
 	context.GetSelf().ReleaseOldGuti(ue)
 
 	// Release existed old SmContext when Initial Registration completed
@@ -2732,10 +2737,14 @@ func HandleRegistrationComplete(ue *context.AmfUe, accessType models.AccessType,
 		ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(accessType), context.UeContextN2NormalRelease,
 			ngap_message.CauseChoiceNas, ngapType.CauseNasPresentNormalRelease)
 	}
-	return GmmFSM.SendEvent(ue.State[accessType], ContextSetupSuccessEvent, fsm.ArgsType{
+	err := GmmFSM.SendEvent(ue.State[accessType], ContextSetupSuccessEvent, fsm.ArgsType{
 		ArgAmfUe:      ue,
 		ArgAccessType: accessType,
 	}, logger.GmmLog)
+	if err == nil && !deferredDeregistration {
+		ue.CompleteUePolicyRegistration(accessType, policyRevision, !ue.MacFailed && ue.SecurityContextIsValid())
+	}
+	return err
 }
 
 // TS 33.501 6.7.2
@@ -2776,6 +2785,7 @@ func HandleSecurityModeComplete(ue *context.AmfUe, anType models.AccessType, pro
 		event := SecurityModeSuccessEvent
 		switch msg := decoded.(type) {
 		case *nas_message.RegReq:
+			ue.CaptureUePolicyRegistrationRequest(anType, msg, true)
 			argsType[ArgNASMessage] = msg
 		case *nas_message.SvcReq:
 			argsType[ArgNASMessage] = msg
@@ -2961,6 +2971,7 @@ func handleDeregistrationRequestDuringRegistration(state *fsm.State, ue *context
 		// The identification (TS 24.501 5.4.3.6 f)), or the registration for mobility and periodic registration
 		// update (TS 24.501 5.5.1.3.8 g)), completes first: the de-registration is progressed then
 		ue.GmmLog.Info("Deregistration Request, progressed once the ongoing procedure completes")
+		ue.LoseUePolicyRegistrationAccess(anType)
 		ue.DeferredDeregistrationRequest = deregistrationRequest
 		return nil
 	}
