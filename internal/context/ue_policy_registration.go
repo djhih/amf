@@ -3,6 +3,7 @@ package context
 import (
 	"encoding/base64"
 	"sync"
+	"sync/atomic"
 
 	"github.com/free5gc/nas/ie"
 	nas_message "github.com/free5gc/nas/message"
@@ -28,23 +29,30 @@ type UePolicyRegistrationObserver interface {
 }
 
 type uePolicyRegistrationAccess struct {
-	revision         uint64
-	registration     uint64
-	accepted         bool
-	acceptedRevision uint64
-	confirmed        bool
-	blocked          bool
-	secure           bool
-	demand           bool
-	raw              []byte
-	request          models.Pcf_UEPolCtrl_PolicyAssociationRequest
-	pcfID            string
+	revision               uint64
+	registration           uint64
+	accepted               bool
+	acceptedRevision       uint64
+	confirmed              bool
+	blocked                bool
+	secure                 bool
+	demand                 bool
+	raw                    []byte
+	request                models.Pcf_UEPolCtrl_PolicyAssociationRequest
+	pcfID                  string
+	deregistration         *uePolicyDeregistrationProcedure
+	pendingDeregistrations map[*uePolicyDeregistrationProcedure]uint64
 }
 
 type uePolicyRegistration struct {
-	revision uint64 // fences shared RegistrationRequest / T3550 data across accesses
-	mu       sync.Mutex
-	accesses map[models.AccessType]*uePolicyRegistrationAccess
+	deferredRequest        *nas_message.DeregReqUEOrig
+	deferredToken          UePolicyDeregistrationToken
+	networkToken           UePolicyDeregistrationToken
+	timerRevision          atomic.Uint64 // 3GPP Registration revision; other access must not invalidate idle timers
+	reachabilityGeneration atomic.Uint64
+	revision               uint64 // fences shared RegistrationRequest / T3550 data across accesses
+	mu                     sync.Mutex
+	accesses               map[models.AccessType]*uePolicyRegistrationAccess
 }
 
 func (amf *AMFContext) SetUePolicyRegistrationObserver(observer UePolicyRegistrationObserver) {
@@ -100,7 +108,8 @@ func (ue *AmfUe) policyRegistrationEvent(access models.AccessType,
 	}
 	// Demand-loss callbacks must not acquire UE/RAN locks under the ownership
 	// gate. A false local prerequisite needs no state/connectivity inspection.
-	ready := s.demand && s.confirmed && s.secure && !s.blocked && access == models.AccessType_3_GPP_ACCESS
+	ready := s.demand && s.confirmed && s.secure && !s.blocked &&
+		len(s.pendingDeregistrations) == 0 && access == models.AccessType_3_GPP_ACCESS
 	if ready {
 		state := ue.State[access]
 		ready = state != nil && state.Is(Registered) && ue.OnGoing(access).Procedure == OnGoingProcedureNothing
@@ -128,9 +137,18 @@ func (ue *AmfUe) beginUePolicyRegistration(access models.AccessType, procedure b
 	observer := ue.policyRegistrationObserver()
 	ue.uePolicyRegistration.mu.Lock()
 	defer ue.uePolicyRegistration.mu.Unlock()
+	if ue.UePolicyAssociationSnapshot().Retired {
+		return
+	}
 	s := ue.policyRegistrationAccess(access)
 	ue.uePolicyRegistration.revision++
+	if access == models.AccessType_3_GPP_ACCESS {
+		ue.uePolicyRegistration.timerRevision.Store(ue.uePolicyRegistration.revision)
+	}
 	s.registration = ue.uePolicyRegistration.revision
+	ue.uePolicyRegistration.deferredRequest = nil
+	ue.uePolicyRegistration.deferredToken = UePolicyDeregistrationToken{}
+	ue.DeferredDeregistrationRequest = nil
 	s.confirmed, s.blocked, s.secure = false, false, false
 	s.raw = nil
 	if procedure {
@@ -265,14 +283,26 @@ func (ue *AmfUe) UePolicyConnectionChanged(access models.AccessType) {
 	ue.emitPolicyRegistration(observer, access, ue.policyRegistrationAccess(access))
 }
 
-func (ue *AmfUe) LoseUePolicyRegistrationAccess(access models.AccessType) {
-	observer := ue.policyRegistrationObserver()
-	if observer == nil {
-		return
+// WithUePolicyCreateAdmission serializes the last live readiness check with
+// producer updates and BeginCreate. commit must be local and nonblocking, and
+// acquires ownership -> coordinator -> association, never the reverse.
+func (ue *AmfUe) WithUePolicyCreateAdmission(access UePolicyAccessMask, revision uint64, commit func() error) error {
+	if ue.policyRegistrationObserver() == nil {
+		return commit()
+	}
+	an := models.AccessType_3_GPP_ACCESS
+	if access == UePolicyAccessNon3GPP {
+		an = models.AccessType_NON_3_GPP_ACCESS
 	}
 	ue.uePolicyRegistration.mu.Lock()
 	defer ue.uePolicyRegistration.mu.Unlock()
-	s := ue.policyRegistrationAccess(access)
-	s.blocked, s.demand, s.confirmed = true, false, false
-	ue.emitPolicyRegistration(observer, access, s)
+	s := ue.policyRegistrationAccess(an)
+	e, valid := ue.policyRegistrationEvent(an, s)
+	if !valid || s.registration != revision || !e.Ready {
+		if valid && s.registration == revision && !e.Ready {
+			ue.policyRegistrationObserver().ObserveRegistration(ue, s.request.Supi, e)
+		}
+		return ErrUePolicyStale
+	}
+	return commit()
 }

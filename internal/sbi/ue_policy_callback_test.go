@@ -121,7 +121,9 @@ func TestUePolicyCallbackGenerationIsolation(t *testing.T) {
 		Association: amf_context.UePolicyAssociationRef{ID: "old", URI: oldURI},
 	})
 	require.NoError(t, err)
-	ue.LoseUePolicyRegistrationAccess(access)
+	deregistration, captureErr := ue.CaptureUePolicyDeregistration(access, amf_context.UePolicyAccess3GPP)
+	require.NoError(t, captureErr)
+	require.True(t, ue.ApplyUePolicyDeregistration(deregistration))
 	_, err = ue.UpdateUePolicyAccesses(0, amf_context.UePolicyAccess3GPP)
 	require.NoError(t, err)
 	deletion, err := ue.BeginUePolicyDelete()

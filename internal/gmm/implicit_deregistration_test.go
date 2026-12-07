@@ -73,7 +73,7 @@ func TestImplicitDeregistrationRemovesUe(t *testing.T) {
 }
 
 // A UE that has contacted the network over 3GPP access, or that is still registered over
-// non-3GPP access, is not implicitly de-registered over 3GPP access.
+// non-3GPP access, retains its UE context. Only the expired access is purged.
 func TestNoImplicitDeregistration(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -103,7 +103,15 @@ func TestNoImplicitDeregistration(t *testing.T) {
 
 			HandleImplicitDeregistration(ue)
 
-			require.Empty(t, udmRequests())
+			if tc.name == "registered over non-3GPP access" {
+				require.Equal(t, []string{
+					"PATCH /nudm-uecm/v1/" + implicitDeregistrationTestSupi + "/registrations/amf-3gpp-access",
+				}, udmRequests())
+				require.Equal(t, "1", ue.SdmSubscriptionId)
+				require.True(t, ue.State[models.AccessType_NON_3_GPP_ACCESS].Is(context.Registered))
+			} else {
+				require.Empty(t, udmRequests())
+			}
 			got, ok := context.GetSelf().AmfUeFindBySupi(implicitDeregistrationTestSupi)
 			require.True(t, ok)
 			require.Same(t, ue, got)
@@ -120,9 +128,7 @@ func TestImplicitDeregistrationOfReplacedContextKeepsNewContext(t *testing.T) {
 
 	HandleImplicitDeregistration(oldUe)
 
-	require.Equal(t, []string{
-		"DELETE /nudm-sdm/v2/" + implicitDeregistrationTestSupi + "/sdm-subscriptions/1",
-	}, udmRequests(), "the registration in the UDM was purged")
+	require.Empty(t, udmRequests(), "a retired owner must not start new NF cleanup")
 	got, ok := context.GetSelf().AmfUeFindBySupi(implicitDeregistrationTestSupi)
 	require.True(t, ok, "the new UE context was removed")
 	require.Same(t, newUe, got)

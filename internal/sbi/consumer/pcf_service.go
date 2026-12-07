@@ -188,41 +188,62 @@ func (s *npcfService) AMPolicyControlUpdate(
 	return nil, err
 }
 
-func (s *npcfService) AMPolicyControlDelete(ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
-	client := s.getAMPolicyClient(ue.PcfUri)
+func (s *npcfService) AMPolicyControlDelete(ue *amf_context.AmfUe) (*models.ProblemDetails, error) {
+	problem, err, deleted := s.deleteAMPolicyResource(ue.PcfUri, ue.PcfId, ue.PolicyAssociationId)
+	if deleted {
+		ue.RemoveAmPolicyAssociation()
+	}
+	return problem, err
+}
+
+// DeleteAMPolicyResource performs HTTP only; it never mutates a UE context.
+func (s *npcfService) DeleteAMPolicyResource(uri, nfID, associationID string) (
+	problemDetails *models.ProblemDetails, err error,
+) {
+	problem, err, deleted := s.deleteAMPolicyResource(uri, nfID, associationID)
+	// A malformed rejection with no ProblemDetails is still not a successful
+	// remote deletion. Legacy callers retain their existing error mapping above.
+	if !deleted && problem == nil && err == nil {
+		err = openapi.ReportError("AM policy deletion not confirmed")
+	}
+	return problem, err
+}
+
+func (s *npcfService) deleteAMPolicyResource(uri, nfID, associationID string) (
+	problemDetails *models.ProblemDetails, err error, deleted bool,
+) {
+	client := s.getAMPolicyClient(uri)
 	if client == nil {
-		return nil, openapi.ReportError("pcf not found")
+		return nil, openapi.ReportError("pcf not found"), false
 	}
 
 	ctx, _, ctxErr := amf_context.GetSelf().GetTokenCtxForNFInstance(
-		models.Nrf_NFMgmt_ServiceName_NPCF_AM_POLICY_CONTROL, models.Nrf_NFMgmt_NFType_PCF, ue.PcfId)
+		models.Nrf_NFMgmt_ServiceName_NPCF_AM_POLICY_CONTROL, models.Nrf_NFMgmt_NFType_PCF, nfID)
 	if ctxErr != nil {
-		return nil, ctxErr
+		return nil, ctxErr, false
 	}
 
 	var deleteReq Npcf_AMPolicy.DeleteIndividualAMPolicyAssociationRequest
-	deleteReq.SetPolAssoId(ue.PolicyAssociationId)
+	deleteReq.SetPolAssoId(associationID)
 
 	_, err = client.IndividualAMPolicyAssociationDocumentApi.DeleteIndividualAMPolicyAssociation(ctx, &deleteReq)
-	if err == nil {
-		ue.RemoveAmPolicyAssociation()
-	} else {
+	if err != nil {
 		switch apiErr := err.(type) {
 		// API error
 		case openapi.GenericOpenAPIError:
 			switch errorModel := apiErr.Model().(type) {
 			case Npcf_AMPolicy.DeleteIndividualAMPolicyAssociationError:
-				return errorModel.ProblemDetails, nil
+				return errorModel.ProblemDetails, nil, false
 			case error:
-				return openapi.ProblemDetailsSystemFailure(errorModel.Error()), nil
+				return openapi.ProblemDetailsSystemFailure(errorModel.Error()), nil, false
 			default:
 				err = openapi.ReportError("openapi error")
 			}
 		case error:
-			return openapi.ProblemDetailsSystemFailure(apiErr.Error()), nil
+			return openapi.ProblemDetailsSystemFailure(apiErr.Error()), nil, false
 		default:
 			err = openapi.ReportError("server no response")
 		}
 	}
-	return nil, err
+	return nil, err, err == nil
 }

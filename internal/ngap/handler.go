@@ -290,6 +290,14 @@ func handleUEContextReleaseCompleteMain(ran *context.AmfRan,
 		ranUe.Log.Warnf("Ignore UE Context Release Complete (no release command was sent)")
 		return
 	}
+	// A delayed access-deregistration response must not even clear the new
+	// connection's pending flag or update its location before revision admission.
+	if ranUe.ReleaseAction == context.UeContextReleaseDeregistrationAccess {
+		if ue := ranUe.GetAmfUe(); ue != nil {
+			ue.CompleteUePolicyDeregistrationRelease(ranUe)
+		}
+		return
+	}
 	ranUe.ReleasePending = false
 
 	if userLocationInformation != nil {
@@ -2879,6 +2887,9 @@ func isLatestAmfUe(amfUe *context.AmfUe) bool {
 // RanUe is gone; if not, the caller removes the RanUe as before.
 func completeUeContextRelease(ran *context.AmfRan, ranUe *context.RanUe) bool {
 	amfUe := ranUe.GetAmfUe()
+	if amfUe != nil && ranUe.ReleaseAction == context.UeContextReleaseDeregistrationAccess {
+		return amfUe.CompleteUePolicyDeregistrationRelease(ranUe)
+	}
 	if !ueContextReleaseOrdered(ran, ranUe, amfUe) {
 		return false
 	}

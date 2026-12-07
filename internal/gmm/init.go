@@ -23,14 +23,16 @@ const (
 )
 
 const (
-	ArgAmfUe               string = "AMF Ue"
-	ArgNASMessage          string = "NAS Message"
-	ArgProcedureCode       string = "Procedure Code"
-	ArgAccessType          string = "Access Type"
-	ArgEAPSuccess          string = "EAP Success"
-	ArgEAPMessage          string = "EAP Message"
-	Arg3GPPDeregistered    string = "3GPP Deregistered"
-	ArgNon3GPPDeregistered string = "Non3GPP Deregistered"
+	ArgUePolicyDeregistration string = "UE Policy Deregistration"
+	ArgUePolicyNasAdmission          = "uePolicyNasAdmission"
+	ArgAmfUe                  string = "AMF Ue"
+	ArgNASMessage             string = "NAS Message"
+	ArgProcedureCode          string = "Procedure Code"
+	ArgAccessType             string = "Access Type"
+	ArgEAPSuccess             string = "EAP Success"
+	ArgEAPMessage             string = "EAP Message"
+	Arg3GPPDeregistered       string = "3GPP Deregistered"
+	ArgNon3GPPDeregistered    string = "Non3GPP Deregistered"
 )
 
 var transitions = fsm.Transitions{
@@ -56,6 +58,8 @@ var transitions = fsm.Transitions{
 	{Event: InitDeregistrationEvent, From: context.SecurityMode, To: context.DeregistrationInitiated},
 	{Event: InitDeregistrationEvent, From: context.ContextSetup, To: context.DeregistrationInitiated},
 	{Event: DeregistrationAcceptEvent, From: context.DeregistrationInitiated, To: context.Deregistered},
+	// The other targeted access need not have received the NAS request itself.
+	{Event: DeregistrationAcceptEvent, From: context.Registered, To: context.Deregistered},
 }
 
 var callbacks = fsm.Callbacks{
@@ -75,5 +79,8 @@ func init() {
 	} else {
 		GmmFSM = f
 	}
-	context.SetImplicitDeregistration(HandleImplicitDeregistration)
+	context.SetImplicitDeregistrationWithRevision(func(ue *context.AmfUe, revision, generation uint64) {
+		handleImplicitDeregistrationRevision(ue, revision, generation)
+	})
+	context.SetNetworkDeregistrationExpired(handleNetworkDeregistrationTermination)
 }

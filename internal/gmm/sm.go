@@ -22,8 +22,34 @@ func DeRegistered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case fsm.EntryEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
 		accessType := args[ArgAccessType].(models.AccessType)
-		amfUe.LoseUePolicyRegistrationAccess(accessType)
-		amfUe.ClearRegistrationRequestData(accessType)
+		token, deregistering := args[ArgUePolicyDeregistration].(context.UePolicyDeregistrationToken)
+		amfUe.UePolicyDeregistrationTransition(accessType, token, false)
+		if !deregistering {
+			// Authentication / registration failure, not a deferred deregistration.
+			mask := context.UePolicyAccess3GPP
+			if accessType == models.AccessType_NON_3_GPP_ACCESS {
+				mask = context.UePolicyAccessNon3GPP
+			}
+			var err error
+			token, err = amfUe.CaptureUePolicyDeregistration(accessType, mask)
+			if err != nil {
+				amfUe.GmmLog.Warn("Invalid registration failure access")
+				return
+			}
+		}
+		if !amfUe.ApplyUePolicyDeregistration(token) {
+			amfUe.UePolicyConnectionChanged(accessType)
+			return
+		}
+		// An implicit expiry is not completion of a Registration procedure.
+		// Shared RegistrationRequest/T3550 may belong to the other access.
+		if token.IsImplicitDeregistration() {
+			return
+		}
+		if !amfUe.WithUePolicyDeregistrationCleanup(token, func() { amfUe.ClearRegistrationRequestData(accessType) }) {
+			amfUe.UePolicyConnectionChanged(accessType)
+			return
+		}
 		amfUe.GmmLog.Debugln("EntryEvent at GMM State[DeRegistered]")
 	case GmmMessageEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
@@ -114,11 +140,16 @@ func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.DeregReqUEOrig:
-			if err := GmmFSM.SendEvent(state, InitDeregistrationEvent, fsm.ArgsType{
-				ArgAmfUe:      amfUe,
-				ArgAccessType: accessType,
-				ArgNASMessage: msg,
-			}, logger.GmmLog); err != nil {
+			token, err := captureUePolicyDeregistration(amfUe, accessType, msg, policyNasAdmission(amfUe, accessType, args))
+			if err == nil {
+				err = initiateUePolicyDeregistration(state, amfUe, accessType, msg, token)
+			}
+			if err != nil {
+				logger.GmmLog.Errorln(err)
+			}
+		case *nas_message.DeregAcceptUETerm:
+			if err := HandleDeregistrationAccept(amfUe, accessType,
+				msg, policyNasAdmission(amfUe, accessType, args)); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.Status5GMM:
@@ -131,7 +162,10 @@ func Registered(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 		}
 	case StartAuthEvent:
 		logger.GmmLog.Debugln(event)
-	case InitDeregistrationEvent:
+	case InitDeregistrationEvent, DeregistrationAcceptEvent:
+		ue := args[ArgAmfUe].(*context.AmfUe)
+		token, _ := args[ArgUePolicyDeregistration].(context.UePolicyDeregistrationToken)
+		ue.UePolicyDeregistrationTransition(accessType, token, true)
 		logger.GmmLog.Debugln(event)
 	case fsm.ExitEvent:
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
@@ -189,7 +223,8 @@ func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			if err := HandleIdentityResponse(amfUe, msg); err != nil {
 				logger.GmmLog.Errorln(err)
 			} else if deferred, errDereg := progressDeferredDeregistration(state, amfUe, accessType,
-				amfUe.DeferredDeregistrationRequest); deferred {
+				amfUe.DeferredDeregistrationRequest,
+				amfUe.DeferredUePolicyDeregistrationToken(amfUe.DeferredDeregistrationRequest)); deferred {
 				if errDereg != nil {
 					logger.GmmLog.Errorln(errDereg)
 				}
@@ -232,7 +267,8 @@ func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.DeregReqUEOrig:
-			if err := handleDeregistrationRequestDuringRegistration(state, amfUe, accessType, msg); err != nil {
+			if err := handleDeregistrationRequestDuringRegistration(state, amfUe, accessType,
+				msg, policyNasAdmission(amfUe, accessType, args)); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.Status5GMM:
@@ -246,6 +282,9 @@ func Authentication(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case AuthSuccessEvent:
 		logger.GmmLog.Debugln(event)
 	case InitDeregistrationEvent:
+		ue := args[ArgAmfUe].(*context.AmfUe)
+		token, _ := args[ArgUePolicyDeregistration].(context.UePolicyDeregistrationToken)
+		ue.UePolicyDeregistrationTransition(accessType, token, true)
 		logger.GmmLog.Debugln(event)
 	case AuthErrorEvent:
 		amfUe = args[ArgAmfUe].(*context.AmfUe)
@@ -350,7 +389,8 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.DeregReqUEOrig:
-			if err := handleDeregistrationRequestDuringRegistration(state, amfUe, accessType, msg); err != nil {
+			if err := handleDeregistrationRequestDuringRegistration(state, amfUe, accessType,
+				msg, policyNasAdmission(amfUe, accessType, args)); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.Status5GMM:
@@ -368,6 +408,9 @@ func SecurityMode(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case StartAuthEvent:
 		logger.GmmLog.Debugln(event)
 	case InitDeregistrationEvent:
+		ue := args[ArgAmfUe].(*context.AmfUe)
+		token, _ := args[ArgUePolicyDeregistration].(context.UePolicyDeregistrationToken)
+		ue.UePolicyDeregistrationTransition(accessType, token, true)
 		logger.GmmLog.Debugln(event)
 	case fsm.ExitEvent:
 		logger.GmmLog.Debugln(event)
@@ -437,7 +480,8 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			if err := HandleIdentityResponse(amfUe, msg); err != nil {
 				logger.GmmLog.Errorln(err)
 			} else if deferred, errDereg := progressDeferredDeregistration(state, amfUe, accessType,
-				amfUe.DeferredDeregistrationRequest); deferred {
+				amfUe.DeferredDeregistrationRequest,
+				amfUe.DeferredUePolicyDeregistrationToken(amfUe.DeferredDeregistrationRequest)); deferred {
 				if errDereg != nil {
 					logger.GmmLog.Errorln(errDereg)
 				}
@@ -473,10 +517,11 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 			// HandleRegistrationComplete enters 5GMM-REGISTERED, which clears the deferred request with the other
 			// registration data
 			deregistrationRequest := amfUe.DeferredDeregistrationRequest
+			token := amfUe.DeferredUePolicyDeregistrationToken(deregistrationRequest)
 			if err := HandleRegistrationComplete(amfUe, accessType, msg); err != nil {
 				logger.GmmLog.Errorln(err)
 			} else if _, err = progressDeferredDeregistration(state, amfUe, accessType,
-				deregistrationRequest); err != nil {
+				deregistrationRequest, token); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.RegReq:
@@ -486,7 +531,8 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.DeregReqUEOrig:
-			if err := handleDeregistrationRequestDuringRegistration(state, amfUe, accessType, msg); err != nil {
+			if err := handleDeregistrationRequestDuringRegistration(state, amfUe, accessType,
+				msg, policyNasAdmission(amfUe, accessType, args)); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		case *nas_message.Status5GMM:
@@ -500,6 +546,9 @@ func ContextSetup(state *fsm.State, event fsm.EventType, args fsm.ArgsType) {
 	case StartAuthEvent:
 		logger.GmmLog.Debugln(event)
 	case InitDeregistrationEvent:
+		ue := args[ArgAmfUe].(*context.AmfUe)
+		token, _ := args[ArgUePolicyDeregistration].(context.UePolicyDeregistrationToken)
+		ue.UePolicyDeregistrationTransition(accessType, token, true)
 		logger.GmmLog.Debugln(event)
 	case ContextSetupSuccessEvent:
 		logger.GmmLog.Debugln(event)
@@ -529,17 +578,23 @@ func DeregisteredInitiated(state *fsm.State, event fsm.EventType, args fsm.ArgsT
 	accessType := args[ArgAccessType].(models.AccessType)
 	switch event {
 	case fsm.EntryEvent:
-		business_metrics.IncrGmmStateGauge(string(accessType), string(state.Current()))
 		amfUe := args[ArgAmfUe].(*context.AmfUe)
-		amfUe.LoseUePolicyRegistrationAccess(args[ArgAccessType].(models.AccessType))
+		token, ok := args[ArgUePolicyDeregistration].(context.UePolicyDeregistrationToken)
+		amfUe.UePolicyDeregistrationTransition(accessType, token, false)
+		if !ok || !amfUe.ApplyUePolicyDeregistration(token) {
+			amfUe.UePolicyConnectionChanged(accessType)
+			amfUe.GmmLog.Warn("Stale deregistration entry rejected")
+			return
+		}
+		business_metrics.IncrGmmStateGauge(string(accessType), string(state.Current()))
 		gmmMessage, ok := args[ArgNASMessage].(*nas_message.DeregReqUEOrig)
 		if !ok {
 			amfUe.GmmLog.Errorf("expected deregistration request, got %T", args[ArgNASMessage])
 			return
 		}
 		amfUe.GmmLog.Debugln("EntryEvent at GMM State[DeregisteredInitiated]")
-		if err := HandleDeregistrationRequest(amfUe, accessType,
-			gmmMessage); err != nil {
+		if err := handleDeregistrationRequest(amfUe, accessType,
+			gmmMessage, token); err != nil {
 			logger.GmmLog.Errorln(err)
 		}
 	case GmmMessageEvent:
@@ -549,7 +604,7 @@ func DeregisteredInitiated(state *fsm.State, event fsm.EventType, args fsm.ArgsT
 		switch msg := gmmMessage.(type) {
 		case *nas_message.DeregAcceptUETerm:
 			if err := HandleDeregistrationAccept(amfUe, accessType,
-				msg); err != nil {
+				msg, policyNasAdmission(amfUe, accessType, args)); err != nil {
 				logger.GmmLog.Errorln(err)
 			}
 		default:
@@ -557,6 +612,9 @@ func DeregisteredInitiated(state *fsm.State, event fsm.EventType, args fsm.ArgsT
 				gmmMessage.MsgType(), state.Current())
 		}
 	case DeregistrationAcceptEvent:
+		ue := args[ArgAmfUe].(*context.AmfUe)
+		token, _ := args[ArgUePolicyDeregistration].(context.UePolicyDeregistrationToken)
+		ue.UePolicyDeregistrationTransition(accessType, token, true)
 		logger.GmmLog.Debugln(event)
 	case fsm.ExitEvent:
 		entryTime := args[ArgAmfUe].(*context.AmfUe).GmmStateEnterTime

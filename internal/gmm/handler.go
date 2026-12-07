@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -427,7 +428,6 @@ func HandleRegistrationRequest(ue *context.AmfUe, anType models.AccessType, proc
 
 	ue.BeginUePolicyRegistrationProcedure(anType)
 
-	ue.DeferredDeregistrationRequest = nil
 	ue.StopT3513()
 	ue.StopT3565()
 	// TS 24.501 5.4.4.6 d): a registration request for mobility or periodic registration update aborts an
@@ -2694,7 +2694,10 @@ func HandleRegistrationComplete(ue *context.AmfUe, accessType models.AccessType,
 	policyRevision := ue.UePolicyRegistrationRevision(accessType)
 	deferredDeregistration := ue.DeferredDeregistrationRequest != nil
 	if deferredDeregistration {
-		ue.LoseUePolicyRegistrationAccess(accessType)
+		token := ue.DeferredUePolicyDeregistrationToken(ue.DeferredDeregistrationRequest)
+		if !ue.ApplyUePolicyDeregistration(token) {
+			return context.ErrUePolicyStale
+		}
 	}
 	context.GetSelf().ReleaseOldGuti(ue)
 
@@ -2827,130 +2830,258 @@ func HandleSecurityModeReject(ue *context.AmfUe, anType models.AccessType,
 func HandleDeregistrationRequest(ue *context.AmfUe, anType models.AccessType,
 	deregistrationRequest *nas_message.DeregReqUEOrig,
 ) error {
+	token, err := captureUePolicyDeregistration(ue, anType, deregistrationRequest)
+	if err != nil {
+		return err
+	}
+	return handleDeregistrationRequest(ue, anType, deregistrationRequest, token)
+}
+
+func handleDeregistrationRequest(ue *context.AmfUe, anType models.AccessType,
+	deregistrationRequest *nas_message.DeregReqUEOrig, token context.UePolicyDeregistrationToken,
+) error {
+	if !ue.ApplyUePolicyDeregistration(token) {
+		return context.ErrUePolicyStale
+	}
+	resources, valid := ue.UePolicyDeregistrationResources(token)
+	if !valid {
+		return context.ErrUePolicyStale
+	}
+	if err := cleanupDeregistrationResources(ue, anType, deregistrationRequest, token, resources); err != nil {
+		return err
+	}
+	return finishDeregistrationAccesses(ue, token, resources)
+}
+
+// Shared NF cleanup keeps the original whole-procedure/global revision fence.
+func cleanupDeregistrationResources(ue *context.AmfUe, anType models.AccessType,
+	deregistrationRequest *nas_message.DeregReqUEOrig, token context.UePolicyDeregistrationToken,
+	resources context.UePolicyDeregistrationResources,
+) error {
 	ue.GmmLog.Info("Handle Deregistration Request(UE Originating)")
-
-	// TS 24.501 5.4.4.6 c): abort an ongoing generic UE configuration update procedure
-	ue.StopT3555()
-
-	targetDeregistrationAccessType := deregistrationRequest.DeregType.AccessType
-	// TS 24.501 5.6.2.2.1: a DEREGISTRATION REQUEST that answers a paging stops T3513 only once it passed the integrity
-	// check. The de-registration also ends the UE's other 5GMM procedures, so all their timers stop.
-	if anType == models.AccessType_3_GPP_ACCESS && !ue.MacFailed {
-		gmm_common.StopAll5GSMMTimers(ue)
+	// No current resource is fetched after I/O. This validates the procedure and
+	// the captured timers under the same producer boundary as new Registration.
+	if !ue.StopUePolicyDeregistrationTimers(token, token.Targets(models.AccessType_3_GPP_ACCESS)) {
+		return context.ErrUePolicyStale
 	}
-
-	ue.SmContextList.Range(func(key, value interface{}) bool {
-		smContext := value.(*context.SmContext)
-
-		if smContext.AccessType() == anType ||
-			targetDeregistrationAccessType == ie.AccessType_3gppAndNon3gpp {
-			problemDetail, err := consumer.GetConsumer().SendReleaseSmContextRequest(ue, smContext, nil, "", nil)
-			if problemDetail != nil {
-				ue.GmmLog.Errorf("Release SmContext Failed Problem[%+v]", problemDetail)
-			} else if err != nil {
-				ue.GmmLog.Errorf("Release SmContext Error[%v]", err.Error())
-			}
+	current := func() bool { return ue.WithUePolicyDeregistrationCleanup(token, func() {}) }
+	stale := func() error {
+		ue.UePolicyConnectionChanged(anType)
+		return context.ErrUePolicyStale
+	}
+	api := consumer.GetConsumer()
+	for _, sm := range resources.SM {
+		if !token.Targets(sm.Access) {
+			continue
 		}
-		return true
-	})
-
-	if ue.AmPolicyAssociation != nil {
-		terminateAmPolicyAssocaition := true
-		switch anType {
-		case models.AccessType_3_GPP_ACCESS:
-			terminateAmPolicyAssocaition = ue.State[models.AccessType_NON_3_GPP_ACCESS].Is(context.Deregistered)
-		case models.AccessType_NON_3_GPP_ACCESS:
-			terminateAmPolicyAssocaition = ue.State[models.AccessType_3_GPP_ACCESS].Is(context.Deregistered)
+		if !current() {
+			return stale()
 		}
-
-		if terminateAmPolicyAssocaition {
-			problemDetails, err := consumer.GetConsumer().AMPolicyControlDelete(ue)
-			if problemDetails != nil {
-				ue.GmmLog.Errorf("AM Policy Control Delete Failed Problem[%+v]", problemDetails)
-			} else if err != nil {
-				ue.GmmLog.Errorf("AM Policy Control Delete Error[%v]", err.Error())
+		problem, err := api.ReleaseSMResource(sm.URI, sm.NFID, sm.Ref,
+			models.Smf_PDUSess_SmContextReleaseData{UeTimeZone: sm.TimeZone}, nil)
+		if !current() {
+			return stale()
+		}
+		if problem == nil && err == nil {
+			if !ue.CompleteUePolicyDeregistrationSM(token, sm) {
+				return stale()
 			}
+		} else {
+			ue.GmmLog.Warn("Deregistration SM resource release failed")
 		}
 	}
-
-	gmm_common.PurgeAmfUeSubscriberData(ue)
-
-	// if Deregistration type is not switch-off, send Deregistration Accept
+	retainAccess := ue.UePolicyDeregistrationRetainsAccess(token)
+	terminatePolicy := false
+	if !ue.WithUePolicyDeregistrationCleanup(token, func() {
+		terminatePolicy = resources.Policy != nil && !retainAccess
+	}) {
+		return stale()
+	}
+	if terminatePolicy {
+		if !current() {
+			return stale()
+		}
+		problem, err := api.DeleteAMPolicyResource(resources.PCFURI, resources.PCFID, resources.PolicyID)
+		if !ue.WithUePolicyDeregistrationCleanup(token, func() {
+			if problem == nil && err == nil && ue.AmPolicyAssociation == resources.Policy &&
+				ue.PolicyAssociationId == resources.PolicyID && ue.PcfUri == resources.PCFURI && ue.PcfId == resources.PCFID {
+				ue.RemoveAmPolicyAssociation()
+			}
+		}) {
+			return stale()
+		}
+		if problem != nil || err != nil {
+			ue.GmmLog.Warn("Deregistration AM policy resource delete failed")
+		}
+	}
+	if resources.ContextValid {
+		if resources.SubscriptionID != "" && !retainAccess {
+			if !current() {
+				return stale()
+			}
+			problem, err := api.UnsubscribeSDMResource(resources.SDMURI, resources.UDMID,
+				resources.SUPI, resources.SubscriptionID)
+			if problem != nil || err != nil {
+				ue.GmmLog.Warn("Deregistration SDM unsubscribe failed")
+			}
+			if !ue.WithUePolicyDeregistrationCleanup(token, func() {
+				if ue.SdmSubscriptionId == resources.SubscriptionID && ue.NudmSDMUri == resources.SDMURI &&
+					ue.UdmId == resources.UDMID {
+					ue.SdmSubscriptionId = ""
+				}
+			}) {
+				return stale()
+			}
+		}
+		for _, access := range []models.AccessType{models.AccessType_3_GPP_ACCESS, models.AccessType_NON_3_GPP_ACCESS} {
+			index := 0
+			if access == models.AccessType_NON_3_GPP_ACCESS {
+				index = 1
+			}
+			if !token.Targets(access) || !resources.Registered[index] {
+				continue
+			}
+			if !current() {
+				return stale()
+			}
+			problem, err := api.PurgeUECMResource(resources.UECMURI, resources.UDMID, resources.SUPI, resources.Guami, access)
+			if problem != nil || err != nil {
+				ue.GmmLog.Warn("Deregistration UECM purge failed")
+			}
+			if !ue.WithUePolicyDeregistrationCleanup(token, func() {
+				if ue.NudmUECMUri == resources.UECMURI && ue.UdmId == resources.UDMID {
+					ue.UeCmRegistered[access] = false
+				}
+			}) {
+				return stale()
+			}
+		}
+	}
 	if !deregistrationRequest.DeregType.Switchoff {
-		gmm_message.SendDeregistrationAccept(ue.GetRanUe(anType))
+		// NAS Accept admission uses the same resource/revision fence. Sending is I/O
+		// and deliberately occurs outside it; already-admitted sends cannot be undone.
+		index := 0
+		if anType == models.AccessType_NON_3_GPP_ACCESS {
+			index = 1
+		}
+		if !current() {
+			return stale()
+		}
+		if ran := resources.Ran[index]; ran != nil {
+			gmm_message.SendDeregistrationAccept(ran)
+		}
 	}
-
-	// TS 23.502 4.2.6, 4.12.3
-	switch targetDeregistrationAccessType {
-	case ie.AccessType_3gpp:
-		if ue.GetRanUe(models.AccessType_3_GPP_ACCESS) != nil {
-			ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(models.AccessType_3_GPP_ACCESS),
-				context.UeContextReleaseUeContext, ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
-		}
-		return GmmFSM.SendEvent(ue.State[models.AccessType_3_GPP_ACCESS], DeregistrationAcceptEvent, fsm.ArgsType{
-			ArgAmfUe:      ue,
-			ArgAccessType: anType,
-		}, logger.GmmLog)
-	case ie.AccessType_Non3gpp:
-		if ue.GetRanUe(models.AccessType_NON_3_GPP_ACCESS) != nil {
-			ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(models.AccessType_NON_3_GPP_ACCESS),
-				context.UeContextReleaseUeContext, ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
-		}
-		return GmmFSM.SendEvent(ue.State[models.AccessType_NON_3_GPP_ACCESS], DeregistrationAcceptEvent, fsm.ArgsType{
-			ArgAmfUe:      ue,
-			ArgAccessType: anType,
-		}, logger.GmmLog)
-	case ie.AccessType_3gppAndNon3gpp:
-		if ue.GetRanUe(models.AccessType_3_GPP_ACCESS) != nil {
-			ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(models.AccessType_3_GPP_ACCESS),
-				context.UeContextReleaseUeContext, ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
-		}
-		if ue.GetRanUe(models.AccessType_NON_3_GPP_ACCESS) != nil {
-			ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(models.AccessType_NON_3_GPP_ACCESS),
-				context.UeContextReleaseUeContext, ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
-		}
-
-		err := GmmFSM.SendEvent(ue.State[models.AccessType_3_GPP_ACCESS], DeregistrationAcceptEvent, fsm.ArgsType{
-			ArgAmfUe:      ue,
-			ArgAccessType: anType,
-		}, logger.GmmLog)
-		if err != nil {
-			ue.GmmLog.Errorln(err)
-		}
-		return GmmFSM.SendEvent(ue.State[models.AccessType_NON_3_GPP_ACCESS], DeregistrationAcceptEvent, fsm.ArgsType{
-			ArgAmfUe:      ue,
-			ArgAccessType: anType,
-		}, logger.GmmLog)
-	}
-
 	return nil
+}
+
+func finishDeregistrationAccesses(ue *context.AmfUe, token context.UePolicyDeregistrationToken,
+	resources context.UePolicyDeregistrationResources,
+) error {
+	var transitionErr error
+	for i, access := range []models.AccessType{models.AccessType_3_GPP_ACCESS, models.AccessType_NON_3_GPP_ACCESS} {
+		if !token.Targets(access) {
+			continue
+		}
+		accessToken := token.ForAccess(access)
+		current := func() bool { return ue.WithUePolicyDeregistrationAccessCleanup(accessToken, func() {}) }
+		if !current() {
+			transitionErr = stderrors.Join(transitionErr, context.ErrUePolicyStale)
+			if token.HasAccessScopedCompletion() {
+				continue
+			}
+			return transitionErr
+		}
+		ran := resources.Ran[i]
+		if ran != nil {
+			if ue.AdmitUePolicyDeregistrationRelease(accessToken, access, ran) {
+				ngap_message.SendUEContextReleaseCommand(ran, context.UeContextReleaseDeregistrationAccess,
+					ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
+			} else if !ue.UePolicyDeregistrationRanReleased(accessToken, access, ran) {
+				transitionErr = stderrors.Join(transitionErr, context.ErrUePolicyStale)
+				if token.HasAccessScopedCompletion() {
+					continue
+				}
+				return transitionErr
+			}
+		}
+		if !current() {
+			transitionErr = stderrors.Join(transitionErr, context.ErrUePolicyStale)
+			if token.HasAccessScopedCompletion() {
+				continue
+			}
+			return transitionErr
+		}
+		err := GmmFSM.SendEvent(ue.State[access], DeregistrationAcceptEvent, fsm.ArgsType{
+			ArgAmfUe: ue, ArgAccessType: access, ArgUePolicyDeregistration: accessToken,
+		}, logger.GmmLog)
+		ue.UePolicyConnectionChanged(access)
+		if err != nil {
+			// A legacy FSM error on one access must not skip another valid
+			// target. The next iteration still checks revision and RAN identity.
+			transitionErr = stderrors.Join(transitionErr, err)
+		}
+	}
+	// Rendezvous with RAN completion: either side may have finished first.
+	ue.RemoveUePolicyDeregistered(token)
+	return transitionErr
 }
 
 // TS 24.501 5.3.7: the implicit de-registration timer expired before the UE contacted the network
 // over 3GPP access, so the AMF de-registers the UE: its PDU sessions, its AM policy association,
 // its registration and subscription in the UDM, and its context.
+// Direct callers admit an implicit expiry at their entry. Production timers
+// supply the epoch saved before both mobile-reachable/implicit timer intervals.
 func HandleImplicitDeregistration(ue *context.AmfUe) {
-	ue.Lock.Lock()
-	defer ue.Lock.Unlock()
+	handleImplicitDeregistrationRevision(ue, ue.UePolicyRegistrationRevision(models.AccessType_3_GPP_ACCESS))
+}
 
-	if ue.CmConnect(models.AccessType_3_GPP_ACCESS) {
+func handleImplicitDeregistrationRevision(ue *context.AmfUe, revision uint64, generation ...uint64) {
+	token, err := ue.CaptureImplicitUePolicyDeregistration(revision, generation...)
+	if err != nil {
 		return
 	}
-	if !ue.State[models.AccessType_NON_3_GPP_ACCESS].Is(context.Deregistered) {
-		ue.GmmLog.Warnln("Implicit De-registration over 3GPP access of a UE registered over non-3GPP access " +
-			"is not supported")
-		return
+	if err = finishExceptionalDeregistration(ue, models.AccessType_3_GPP_ACCESS, token); err != nil {
+		ue.GmmLog.Warn("Implicit deregistration completion rejected or incomplete")
 	}
+}
 
-	ue.GmmLog.Info("Implicit De-registration")
-	if current, ok := context.GetSelf().AmfUeFindBySupi(ue.Supi); ok && current != ue {
-		// A new registration of the UE replaced this context: the registration in the UDM is the new one's
-		ue.UeCmRegistered[models.AccessType_3_GPP_ACCESS] = false
+// Reuses the procedure-owned cleanup without fabricating NAS/security evidence.
+// Switch-off semantics here only suppress sending a UE-originating NAS Accept.
+func finishExceptionalDeregistration(ue *context.AmfUe, source models.AccessType,
+	token context.UePolicyDeregistrationToken,
+) error {
+	access := ie.AccessType_3gpp
+	if token.Targets(models.AccessType_NON_3_GPP_ACCESS) {
+		access = ie.AccessType_Non3gpp
+		if token.Targets(models.AccessType_3_GPP_ACCESS) {
+			access = ie.AccessType_3gppAndNon3gpp
+		}
 	}
-	if err := gmm_common.PurgeSubscriberData(ue, models.AccessType_3_GPP_ACCESS); err != nil {
-		ue.GmmLog.Errorf("Purge subscriber data Error[%v]", err)
+	request := &nas_message.DeregReqUEOrig{DeregType: &ie.DeregType{AccessType: access, Switchoff: true}}
+	if !token.HasAccessScopedCompletion() {
+		return handleDeregistrationRequest(ue, source, request, token)
 	}
-	gmm_common.RemoveAmfUe(ue, true)
+	if !ue.ApplyUePolicyDeregistration(token) && !token.IsNetworkDeregistration() {
+		return context.ErrUePolicyStale
+	}
+	resources, valid := ue.UePolicyDeregistrationAccessResources(token)
+	if !valid {
+		return context.ErrUePolicyStale
+	}
+	sharedErr := cleanupDeregistrationResources(ue, source, request, token, resources)
+	if sharedErr != nil {
+		// This is NOT shared cleanup success. Keep the snapshot/current resources
+		// untouched and report that obligation; never recapture a new revision.
+		ue.GmmLog.Warn("Deregistration shared cleanup deferred: registration fence changed")
+	}
+	return stderrors.Join(sharedErr, finishDeregistrationAccesses(ue, token, resources))
+}
+
+func handleNetworkDeregistrationTermination(ue *context.AmfUe, token context.UePolicyDeregistrationToken) {
+	source := token.SourceAccess()
+	if err := finishExceptionalDeregistration(ue, source, token); err != nil {
+		ue.GmmLog.Warn("Network deregistration completion rejected or incomplete")
+	}
 }
 
 // handleDeregistrationRequestDuringRegistration handles a DEREGISTRATION REQUEST that comes while a registration
@@ -2961,8 +3092,12 @@ func HandleImplicitDeregistration(ue *context.AmfUe) {
 // SUCI or of the IMEI), or before the REGISTRATION COMPLETE of a registration for mobility and periodic registration
 // update, is progressed once that procedure completes (TS 24.501 5.4.3.6 f), 5.5.1.3.8 g)).
 func handleDeregistrationRequestDuringRegistration(state *fsm.State, ue *context.AmfUe, anType models.AccessType,
-	deregistrationRequest *nas_message.DeregReqUEOrig,
+	deregistrationRequest *nas_message.DeregReqUEOrig, admission ...context.UePolicyNasAdmission,
 ) error {
+	token, err := captureUePolicyDeregistration(ue, anType, deregistrationRequest, admission...)
+	if err != nil {
+		return err
+	}
 	// An IDENTITY REQUEST is outstanding, or the REGISTRATION ACCEPT waits for its completion, with or without the
 	// timers T3570 and T3550 in the configuration
 	if !deregistrationRequest.DeregType.Switchoff && (ue.RequestIdentityType != ie.IdType_5GS_None ||
@@ -2971,8 +3106,9 @@ func handleDeregistrationRequestDuringRegistration(state *fsm.State, ue *context
 		// The identification (TS 24.501 5.4.3.6 f)), or the registration for mobility and periodic registration
 		// update (TS 24.501 5.5.1.3.8 g)), completes first: the de-registration is progressed then
 		ue.GmmLog.Info("Deregistration Request, progressed once the ongoing procedure completes")
-		ue.LoseUePolicyRegistrationAccess(anType)
-		ue.DeferredDeregistrationRequest = deregistrationRequest
+		if !ue.DeferUePolicyDeregistration(deregistrationRequest, token) || !ue.ApplyUePolicyDeregistration(token) {
+			return context.ErrUePolicyStale
+		}
 		return nil
 	}
 	if !deregistrationRequest.DeregType.Switchoff && !state.Is(context.SecurityMode) &&
@@ -2981,66 +3117,46 @@ func handleDeregistrationRequestDuringRegistration(state *fsm.State, ue *context
 			"registration is complete", state.Current())
 	}
 	ue.GmmLog.Info("Deregistration Request, abort the ongoing registration")
-	ue.StopT3550()
-	ue.StopT3560()
-	ue.StopT3570()
-	return GmmFSM.SendEvent(state, InitDeregistrationEvent, fsm.ArgsType{
-		ArgAmfUe:      ue,
-		ArgAccessType: anType,
-		ArgNASMessage: deregistrationRequest,
-	}, logger.GmmLog)
+	if !ue.AbortUePolicyDeregistrationTimers(token) {
+		return context.ErrUePolicyStale
+	}
+	return initiateUePolicyDeregistration(state, ue, anType, deregistrationRequest, token)
 }
 
 // progressDeferredDeregistration progresses deregistrationRequest, the DEREGISTRATION REQUEST that came during the
 // procedure that has just completed, if there is one (TS 24.501 5.4.3.6 f), 5.5.1.3.8 g)), and reports whether there
 // was one.
 func progressDeferredDeregistration(state *fsm.State, ue *context.AmfUe, anType models.AccessType,
-	deregistrationRequest *nas_message.DeregReqUEOrig,
+	deregistrationRequest *nas_message.DeregReqUEOrig, token context.UePolicyDeregistrationToken,
 ) (bool, error) {
 	if deregistrationRequest == nil {
 		return false, nil
 	}
-	ue.DeferredDeregistrationRequest = nil
+	if !ue.ApplyUePolicyDeregistration(token) {
+		return true, context.ErrUePolicyStale
+	}
+	if !ue.WithUePolicyDeregistrationCleanup(token, func() { ue.DeferredDeregistrationRequest = nil }) {
+		return true, context.ErrUePolicyStale
+	}
 	ue.GmmLog.Info("Progress the Deregistration Request received during the procedure")
-	return true, GmmFSM.SendEvent(state, InitDeregistrationEvent, fsm.ArgsType{
-		ArgAmfUe:      ue,
-		ArgAccessType: anType,
-		ArgNASMessage: deregistrationRequest,
-	}, logger.GmmLog)
+	return true, initiateUePolicyDeregistration(state, ue, anType, deregistrationRequest, token)
 }
 
 // TS 23.502 4.2.2.3
 func HandleDeregistrationAccept(ue *context.AmfUe, anType models.AccessType,
-	deregistrationAccept *nas_message.DeregAcceptUETerm,
+	deregistrationAccept *nas_message.DeregAcceptUETerm, admission ...context.UePolicyNasAdmission,
 ) error {
+	token := ue.NetworkUePolicyDeregistration(admission...)
+	if token.SourceAccess() != anType {
+		return context.ErrUePolicyStale
+	}
+	completion, ok := ue.ClaimNetworkUePolicyDeregistration(token)
+	if !ok {
+		return context.ErrUePolicyStale
+	}
 	ue.GmmLog.Info("Handle Deregistration Accept(UE Terminated)")
 
-	ue.StopT3522()
-
-	switch ue.DeregistrationTargetAccessType {
-	case ie.AccessType_3gpp:
-		if ue.GetRanUe(models.AccessType_3_GPP_ACCESS) != nil {
-			ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(models.AccessType_3_GPP_ACCESS),
-				context.UeContextReleaseUeContext, ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
-		}
-	case ie.AccessType_Non3gpp:
-		if ue.GetRanUe(models.AccessType_NON_3_GPP_ACCESS) != nil {
-			ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(models.AccessType_NON_3_GPP_ACCESS),
-				context.UeContextReleaseUeContext, ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
-		}
-	case ie.AccessType_3gppAndNon3gpp:
-		if ue.GetRanUe(models.AccessType_3_GPP_ACCESS) != nil {
-			ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(models.AccessType_3_GPP_ACCESS),
-				context.UeContextReleaseUeContext, ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
-		}
-		if ue.GetRanUe(models.AccessType_NON_3_GPP_ACCESS) != nil {
-			ngap_message.SendUEContextReleaseCommand(ue.GetRanUe(models.AccessType_NON_3_GPP_ACCESS),
-				context.UeContextReleaseUeContext, ngap_message.CauseChoiceNas, ngapType.CauseNasPresentDeregister)
-		}
-	}
-
-	ue.DeregistrationTargetAccessType = 0
-	return nil
+	return finishExceptionalDeregistration(ue, anType, completion)
 }
 
 func HandleStatus5GMM(ue *context.AmfUe, anType models.AccessType, status5GMM *nas_message.Status5GMM) error {

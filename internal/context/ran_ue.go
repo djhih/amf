@@ -32,6 +32,7 @@ const (
 	UeContextN2NormalRelease RelAction = iota
 	UeContextReleaseHandover
 	UeContextReleaseUeContext
+	UeContextReleaseDeregistrationAccess
 )
 
 type RanUe struct {
@@ -77,6 +78,8 @@ type RanUe struct {
 	Trsr string
 	/* Ue Context Release Action */
 	ReleaseAction RelAction
+	// Immutable procedure installed before sending the deregistration release.
+	deregistrationRelease atomic.Pointer[uePolicyDeregistrationProcedure]
 	/* context used for AMF Re-allocation procedure */
 	OldAmfName            string
 	InitialUEMessage      []byte

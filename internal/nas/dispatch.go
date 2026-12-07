@@ -6,10 +6,8 @@ import (
 
 	"github.com/free5gc/amf/internal/context"
 	"github.com/free5gc/amf/internal/gmm"
-	"github.com/free5gc/amf/internal/logger"
 	"github.com/free5gc/nas/message"
 	"github.com/free5gc/openapi/models"
-	"github.com/free5gc/util/fsm"
 )
 
 func Dispatch(ue *context.AmfUe, accessType models.AccessType, procedureCode int64, msg message.Message) error {
@@ -24,10 +22,5 @@ func Dispatch(ue *context.AmfUe, accessType models.AccessType, procedureCode int
 		return fmt.Errorf("UE State is empty (accessType=%q). Can't send GSM Message", accessType)
 	}
 
-	return gmm.GmmFSM.SendEvent(ue.State[accessType], gmm.GmmMessageEvent, fsm.ArgsType{
-		gmm.ArgAmfUe:         ue,
-		gmm.ArgAccessType:    accessType,
-		gmm.ArgNASMessage:    msg,
-		gmm.ArgProcedureCode: procedureCode,
-	}, logger.GmmLog)
+	return gmm.DispatchGmmMessage(ue, accessType, procedureCode, msg)
 }

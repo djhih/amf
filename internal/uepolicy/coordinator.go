@@ -413,21 +413,23 @@ func (c *Coordinator) create(w *ownerWork, revision uint64) {
 		return
 	}
 	var op amf_context.UePolicyOperation
-	err = c.amf.WithUePolicyOwner(w.ue, w.supi, func(epoch uint64) error {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if epoch != w.epoch || revision != w.revision || !c.actionableLocked(w) {
-			return amf_context.ErrUePolicyOwner
-		}
-		var beginErr error
-		op, beginErr = w.ue.BeginUePolicyCreate(pcf)
-		if beginErr == nil && c.callbackRoot != "" {
-			event.Request.NotificationUri, beginErr = w.ue.PublishUePolicyCallback(op, c.callbackRoot+"/ue-policy/")
-		}
-		return beginErr
+	err = w.ue.WithUePolicyCreateAdmission(event.Access, event.RegistrationRevision, func() error {
+		return c.amf.WithUePolicyOwner(w.ue, w.supi, func(epoch uint64) error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if epoch != w.epoch || revision != w.revision || !c.actionableLocked(w) {
+				return amf_context.ErrUePolicyOwner
+			}
+			var beginErr error
+			op, beginErr = w.ue.BeginUePolicyCreate(pcf)
+			if beginErr == nil && c.callbackRoot != "" {
+				event.Request.NotificationUri, beginErr = w.ue.PublishUePolicyCallback(op, c.callbackRoot+"/ue-policy/")
+			}
+			return beginErr
+		})
 	})
 	if err != nil {
 		if op.Snapshot().Generation != 0 {

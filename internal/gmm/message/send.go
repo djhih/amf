@@ -589,8 +589,17 @@ func SendDeregistrationRequest(ue *context.RanUe, accessType uint8, reRegistrati
 		logger.GmmLog.Error("SendDeregistrationRequest: AmfUe is nil")
 		return
 	}
+	if ue.Ran == nil {
+		amfUe.GmmLog.Warn("SendDeregistrationRequest: RAN is nil")
+		return
+	}
 	amfUe.GmmLog.Info("Send Deregistration Request")
 
+	token, err := amfUe.BeginNetworkUePolicyDeregistration(ue.Ran.AnType, accessType)
+	if err != nil {
+		amfUe.GmmLog.Warn("Cannot admit network deregistration")
+		return
+	}
 	nasMsg, err := BuildDeregistrationRequest(ue, accessType, reRegistrationRequired, cause5GMM)
 	if err != nil {
 		amfUe.GmmLog.Error(err.Error())
@@ -600,7 +609,10 @@ func SendDeregistrationRequest(ue *context.RanUe, accessType uint8, reRegistrati
 	if context.GetSelf().T3522Cfg.Enable {
 		cfg := context.GetSelf().T3522Cfg
 		amfUe.GmmLog.Infof("Start T3522 timer")
-		amfUe.StartT3522(cfg, func(expireTimes int32) {
+		if !amfUe.StartNetworkUePolicyDeregistrationTimer(token, cfg, func(expireTimes int32) {
+			if !amfUe.WithUePolicyDeregistrationCleanup(token, func() {}) {
+				return
+			}
 			if n2Released(ue) {
 				amfUe.GmmLog.Warnf("T3522 expires, N2 connection released: Deregistration Request not retransmitted "+
 					"(retry: %d)", expireTimes)
@@ -616,22 +628,15 @@ func SendDeregistrationRequest(ue *context.RanUe, accessType uint8, reRegistrati
 			ngap_message.SendDownlinkNasTransport(ue, retransmission, nil)
 		}, func() {
 			amfUe.GmmLog.Warnf("T3522 Expires %d times, abort deregistration procedure", cfg.MaxRetryTimes)
-			switch accessType {
-			case ie.AccessType_3gpp:
-				amfUe.GmmLog.Warnln("UE accessType[3GPP] transfer to Deregistered state")
-				amfUe.State[models.AccessType_3_GPP_ACCESS].Set(context.Deregistered)
-			case ie.AccessType_Non3gpp:
-				amfUe.GmmLog.Warnln("UE accessType[Non3GPP] transfer to Deregistered state")
-				amfUe.State[models.AccessType_NON_3_GPP_ACCESS].Set(context.Deregistered)
-			default:
-				amfUe.GmmLog.Warnln("UE accessType[3GPP] transfer to Deregistered state")
-				amfUe.State[models.AccessType_3_GPP_ACCESS].Set(context.Deregistered)
-				amfUe.GmmLog.Warnln("UE accessType[Non3GPP] transfer to Deregistered state")
-				amfUe.State[models.AccessType_NON_3_GPP_ACCESS].Set(context.Deregistered)
-			}
-		})
+			amfUe.ExpireNetworkUePolicyDeregistration(token)
+		}) {
+			return
+		}
 	}
 
+	if !amfUe.WithUePolicyDeregistrationCleanup(token, func() {}) {
+		return
+	}
 	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 }
 

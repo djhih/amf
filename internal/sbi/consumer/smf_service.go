@@ -585,14 +585,24 @@ func (s *nsmfService) SendReleaseSmContextRequest(ue *amf_context.AmfUe, smConte
 	cause *amf_context.CauseAll, n2SmInfoType models.Smf_PDUSess_N2SmInfoType,
 	n2Info []byte,
 ) (detail *models.ProblemDetails, err error) {
-	client := s.getPDUSessionClient(smContext.SmfUri())
+	problem, err := s.ReleaseSMResource(smContext.SmfUri(), smContext.SmfID(), smContext.SmContextRef(),
+		s.buildReleaseSmContextRequest(ue, cause, n2SmInfoType, n2Info), n2Info)
+	if problem == nil && err == nil {
+		ue.DeleteSmContext(smContext.PduSessionID(), smContext.AccessType())
+	}
+	return problem, err
+}
+
+// ReleaseSMResource uses immutable endpoint/ref/body values, with no UE writes.
+func (s *nsmfService) ReleaseSMResource(uri, nfID, ref string,
+	releaseData models.Smf_PDUSess_SmContextReleaseData, n2Info []byte,
+) (detail *models.ProblemDetails, err error) {
+	client := s.getPDUSessionClient(uri)
 	if client == nil {
 		return nil, openapi.ReportError("smf not found")
 	}
 
-	releaseData := s.buildReleaseSmContextRequest(ue, cause, n2SmInfoType, n2Info)
-
-	smCtxRef := smContext.SmContextRef()
+	smCtxRef := ref
 	releaseSmContextRequest := Nsmf_PDUSession.ReleaseSmContextRequest{
 		SmContextRef: &smCtxRef,
 		RequestBody: &models.ReleaseSmContextRequestBody{
@@ -602,16 +612,14 @@ func (s *nsmfService) SendReleaseSmContextRequest(ue *amf_context.AmfUe, smConte
 	}
 
 	ctx, _, err := amf_context.GetSelf().GetTokenCtxForNFInstance(
-		models.Nrf_NFMgmt_ServiceName_NSMF_PDUSESSION, models.Nrf_NFMgmt_NFType_SMF, smContext.SmfID())
+		models.Nrf_NFMgmt_ServiceName_NSMF_PDUSESSION, models.Nrf_NFMgmt_NFType_SMF, nfID)
 	if err != nil {
 		return nil, err
 	}
 	_, localErr := client.IndividualSMContextApi.ReleaseSmContext(
 		ctx, &releaseSmContextRequest)
 
-	if localErr == nil {
-		ue.DeleteSmContext(smContext.PduSessionID(), smContext.AccessType())
-	} else {
+	if localErr != nil {
 		err = localErr
 		switch apiErr := localErr.(type) {
 		// API error

@@ -127,7 +127,10 @@ func TestUePolicyRegistrationDeferredDeregistrationHook(t *testing.T) {
 	ue.State[access].Set(context.ContextSetup)
 	ue.BeginUePolicyRegistration(access)
 	gmm_message.SendRegistrationAccept(ue, access, nil, nil, nil, nil, nil)
-	ue.DeferredDeregistrationRequest = &nas_message.DeregReqUEOrig{}
+	request := notSwitchOff()
+	token, err := captureUePolicyDeregistration(ue, models.AccessType_3_GPP_ACCESS, request)
+	require.NoError(t, err)
+	require.True(t, ue.DeferUePolicyDeregistration(request, token))
 	require.NoError(t, HandleRegistrationComplete(ue, access, &nas_message.RegComplete{}))
 	require.False(t, r.events[len(r.events)-1].Demand)
 	ue.CompleteUePolicyRegistration(access, ue.UePolicyRegistrationRevision(access), true)

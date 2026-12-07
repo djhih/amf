@@ -345,21 +345,27 @@ func (s *nudmService) SDMGetSliceSelectionSubscriptionData(
 	return problemDetails, err
 }
 
-func (s *nudmService) SDMUnsubscribe(ue *amf_context.AmfUe) (problemDetails *models.ProblemDetails, err error) {
-	client := s.getSubscriberDMngmntClients(ue.NudmSDMUri)
+func (s *nudmService) SDMUnsubscribe(ue *amf_context.AmfUe) (*models.ProblemDetails, error) {
+	return s.UnsubscribeSDMResource(ue.NudmSDMUri, ue.UdmId, ue.Supi, ue.SdmSubscriptionId)
+}
+
+func (s *nudmService) UnsubscribeSDMResource(uri, nfID, supi, subscriptionID string) (
+	problemDetails *models.ProblemDetails, err error,
+) {
+	client := s.getSubscriberDMngmntClients(uri)
 	if client == nil {
 		return nil, openapi.ReportError("udm not found")
 	}
 
 	ctx, _, err := amf_context.GetSelf().GetTokenCtxForNFInstance(
-		models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFType_UDM, ue.UdmId)
+		models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFType_UDM, nfID)
 	if err != nil {
 		return nil, err
 	}
 
 	unsubscribeReq := Nudm_SubscriberDataManagement.UnsubscribeRequest{
-		UeId:           &ue.Supi,
-		SubscriptionId: &ue.SdmSubscriptionId,
+		UeId:           &supi,
+		SubscriptionId: &subscriptionID,
 	}
 
 	_, localErr := client.SubscriptionDeletionApi.Unsubscribe(ctx, &unsubscribeReq)
@@ -494,17 +500,25 @@ func (s *nudmService) UeCmRegistration(
 	return nil, nil
 }
 
-func (s *nudmService) UeCmDeregistration(
-	ue *amf_context.AmfUe, accessType models.AccessType,
+func (s *nudmService) UeCmDeregistration(ue *amf_context.AmfUe, accessType models.AccessType) (
+	*models.ProblemDetails, error,
+) {
+	return s.PurgeUECMResource(ue.NudmUECMUri, ue.UdmId, ue.Supi,
+		amf_context.GetSelf().ServedGuamiList[0], accessType)
+}
+
+// PurgeUECMResource cannot revoke an already-sent purge or distinguish remote
+// registrations that reuse the same SUPI. Callers must retain that limitation.
+func (s *nudmService) PurgeUECMResource(
+	uri, nfID, supi string, guami models.Guami, accessType models.AccessType,
 ) (*models.ProblemDetails, error) {
-	client := s.getUEContextMngmntClient(ue.NudmUECMUri)
+	client := s.getUEContextMngmntClient(uri)
 	if client == nil {
 		return nil, openapi.ReportError("udm not found")
 	}
 
-	amfSelf := amf_context.GetSelf()
 	ctx, _, err := amf_context.GetSelf().GetTokenCtxForNFInstance(
-		models.Nrf_NFMgmt_ServiceName_NUDM_UECM, models.Nrf_NFMgmt_NFType_UDM, ue.UdmId)
+		models.Nrf_NFMgmt_ServiceName_NUDM_UECM, models.Nrf_NFMgmt_NFType_UDM, nfID)
 	if err != nil {
 		return nil, err
 	}
@@ -512,12 +526,12 @@ func (s *nudmService) UeCmDeregistration(
 	switch accessType {
 	case models.AccessType_3_GPP_ACCESS:
 		modificationData := models.Udm_UECM_Amf3GppAccessRegistrationModification{
-			Guami:     &amfSelf.ServedGuamiList[0],
+			Guami:     &guami,
 			PurgeFlag: true,
 		}
 
 		modificationReq := Nudm_UEContextManagement.Update3GppRegistrationRequest{
-			UeId:        &ue.Supi,
+			UeId:        &supi,
 			RequestBody: &modificationData,
 		}
 
@@ -546,11 +560,11 @@ func (s *nudmService) UeCmDeregistration(
 		}
 	case models.AccessType_NON_3_GPP_ACCESS:
 		modificationData := models.Udm_UECM_AmfNon3GppAccessRegistrationModification{
-			Guami:     &amfSelf.ServedGuamiList[0],
+			Guami:     &guami,
 			PurgeFlag: true,
 		}
 		modificationReq := Nudm_UEContextManagement.UpdateNon3GppRegistrationRequest{
-			UeId:        &ue.Supi,
+			UeId:        &supi,
 			RequestBody: &modificationData,
 		}
 

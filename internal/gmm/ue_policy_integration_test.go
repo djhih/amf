@@ -86,7 +86,7 @@ func assertRegistrationIO(t *testing.T, a *registrationIntegrationConsumer, sear
 	require.Equal(t, []int{search, create, remove}, []int{s, c, d})
 }
 
-func integrationCoordinator(t *testing.T, ursp *factory.Ursp, api *registrationIntegrationConsumer,
+func integrationCoordinator(t *testing.T, ursp *factory.Ursp, api uepolicy.Consumer,
 ) (*context.AmfUe, *uepolicy.Coordinator, *context.AMFContext) {
 	t.Helper()
 	self := context.GetSelf()
@@ -173,7 +173,10 @@ func TestUePolicyIntegrationNoAdmission(t *testing.T) {
 					ue.MacFailed = true
 					integrationComplete(t, ue)
 				case "deferred deregistration":
-					ue.DeferredDeregistrationRequest = &nas_message.DeregReqUEOrig{}
+					request := notSwitchOff()
+					token, err := captureUePolicyDeregistration(ue, models.AccessType_3_GPP_ACCESS, request)
+					require.NoError(t, err)
+					require.True(t, ue.DeferUePolicyDeregistration(request, token))
 					integrationComplete(t, ue)
 				}
 				synctest.Wait()

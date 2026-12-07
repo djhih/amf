@@ -558,6 +558,10 @@ func (ue *AmfUe) AttachRanUe(ranUe *RanUe) {
 // ranUe.SetAmfUe is called last, so a goroutine that reaches the AmfUe through
 // ranUe.GetAmfUe() also sees the log fields set here.
 func (ue *AmfUe) AttachRanUeLocked(ranUe *RanUe) {
+	// Removal admission holds RanUeMu through irreversible retirement.
+	if ue.UePolicyAssociationSnapshot().Retired {
+		return
+	}
 	ue.RanUe[ranUe.Ran.AnType] = ranUe
 	ue.updateLogFields(ranUe.Ran.AnType)
 
@@ -1298,6 +1302,12 @@ var mobileReachableTimerMargin = 4 * time.Minute
 // Package gmm sets it with SetImplicitDeregistration.
 var implicitDeregistration func(ue *AmfUe)
 
+var implicitDeregistrationWithRevision func(*AmfUe, uint64, uint64)
+
+func SetImplicitDeregistrationWithRevision(procedure func(*AmfUe, uint64, uint64)) {
+	implicitDeregistrationWithRevision = procedure
+}
+
 // SetImplicitDeregistration sets the procedure that runs when the implicit de-registration timer
 // of a UE expires before the UE contacts the network (TS 24.501 5.3.7).
 func SetImplicitDeregistration(procedure func(ue *AmfUe)) {
@@ -1314,6 +1324,8 @@ func (ue *AmfUe) startMobileReachableTimer() {
 	if ue.T3512Value <= 0 {
 		return
 	}
+	revision := ue.uePolicyRegistration.timerRevision.Load()
+	generation := ue.uePolicyRegistration.reachabilityGeneration.Load()
 	value := time.Duration(ue.T3512Value)*time.Second + mobileReachableTimerMargin
 	ue.GmmLog.Infof("Start mobile reachable timer (%v)", value)
 	var timer *Timer
@@ -1324,15 +1336,19 @@ func (ue *AmfUe) startMobileReachableTimer() {
 			return
 		}
 		ue.MobileReachableTimer = nil
+		if ue.uePolicyRegistration.timerRevision.Load() != revision ||
+			ue.uePolicyRegistration.reachabilityGeneration.Load() != generation {
+			return
+		}
 		ue.GmmLog.Infof("Mobile reachable timer expires, start implicit de-registration timer (%v)", value)
-		ue.startImplicitDeregistrationTimer(value)
+		ue.startImplicitDeregistrationTimer(value, revision, generation)
 	})
 	ue.MobileReachableTimer = timer
 }
 
 // startImplicitDeregistrationTimer starts the implicit de-registration timer.  The caller must
 // hold ue.RanUeMu.
-func (ue *AmfUe) startImplicitDeregistrationTimer(value time.Duration) {
+func (ue *AmfUe) startImplicitDeregistrationTimer(value time.Duration, revision, generation uint64) {
 	var timer *Timer
 	timer = NewTimer(value, 0, func(int32) {}, func() {
 		ue.RanUeMu.Lock()
@@ -1341,11 +1357,16 @@ func (ue *AmfUe) startImplicitDeregistrationTimer(value time.Duration) {
 			ue.ImplicitDeregistrationTimer = nil
 		}
 		ue.RanUeMu.Unlock()
-		if !expired || implicitDeregistration == nil {
+		if !expired || ue.uePolicyRegistration.timerRevision.Load() != revision ||
+			ue.uePolicyRegistration.reachabilityGeneration.Load() != generation {
 			return
 		}
 		ue.GmmLog.Infof("Implicit de-registration timer expires")
-		implicitDeregistration(ue)
+		if implicitDeregistrationWithRevision != nil {
+			implicitDeregistrationWithRevision(ue, revision, generation)
+		} else if implicitDeregistration != nil {
+			implicitDeregistration(ue)
+		}
 	})
 	ue.ImplicitDeregistrationTimer = timer
 }
@@ -1353,6 +1374,7 @@ func (ue *AmfUe) startImplicitDeregistrationTimer(value time.Duration) {
 // stopMobileReachableTimers stops the mobile reachable timer and the implicit de-registration
 // timer.  The caller must hold ue.RanUeMu.
 func (ue *AmfUe) stopMobileReachableTimers() {
+	ue.uePolicyRegistration.reachabilityGeneration.Add(1)
 	if ue.MobileReachableTimer != nil {
 		ue.GmmLog.Infof("Stop mobile reachable timer")
 		ue.MobileReachableTimer.Stop()
