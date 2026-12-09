@@ -196,6 +196,13 @@ func uePolicyCreateRejected(status int, problem *models.ProblemDetails) bool {
 	if problem == nil || int(problem.Status) != status {
 		return false
 	}
+	// TS 29.500 V17.16.0 clause 5.2.7.2: an operation the PCF does not support
+	// is rejected with 501 Not Implemented (no cause needed). A PCF without
+	// Npcf_UEPolicyControl, or with URSP disabled, never created anything; the
+	// matching ProblemDetails status shows that the PCF itself answered.
+	if status == http.StatusNotImplemented {
+		return true
+	}
 	if status == http.StatusConflict {
 		return problem.Cause == "ASSOCIATION_EXISTS"
 	}
