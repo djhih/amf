@@ -170,6 +170,12 @@ func TestUePolicyAssociationCreateOutcomes(t *testing.T) {
 			false,
 		},
 		{"conflict", 409, "", `{"status":409,"cause":"ASSOCIATION_EXISTS"}`, amf_context.UePolicyCreateFailed, false},
+		{
+			"not implemented", 501, "", `{"status":501,"title":"Not Implemented"}`,
+			amf_context.UePolicyCreateFailed,
+			false,
+		},
+		{"bare 501", 501, "", `{}`, amf_context.UePolicyCreateUncertain, false},
 		{"arbitrary 400", 400, "", `{"status":400,"cause":"UNRECOGNIZED"}`, amf_context.UePolicyCreateUncertain, false},
 		{"proxy 404", 404, "", `not found`, amf_context.UePolicyCreateUncertain, false},
 		{

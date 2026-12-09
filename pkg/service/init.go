@@ -329,14 +329,25 @@ func (a *AmfApp) terminateProcedure() {
 	// no heartbeat PATCH or re-registration PUT may land after the deregistration
 	a.Consumer().WaitHeartbeatStopped()
 
+	deregisterFromNRF(a.Consumer(), policyErr)
+}
+
+type nfDeregisterer interface {
+	SendDeregisterNFInstance() (*models.ProblemDetails, error)
+}
+
+// deregisterFromNRF always deregisters the NF instance on termination (TS 23.502
+// V17.11.0 clause 4.17.3: "when e.g. it's about to gracefully shut down").
+// Unresolved UE policy records are not persisted, so nothing can complete them
+// after this process exits; keeping the stale NF profile registered would only
+// make other NFs discover an AMF that is gone. The records were already logged
+// by shutdownUePolicy for manual cleanup on the PCF.
+func deregisterFromNRF(nrf nfDeregisterer, policyErr error) {
 	if policyErr != nil {
-		// Keep identity/NRF registration available for outstanding cleanup. The app
-		// retains coordinator status; this MVP has no restart/persistence guarantee.
-		logger.MainLog.Error("AMF termination has unresolved UE policy cleanup; NRF deregistration skipped")
-		return
+		logger.MainLog.Warnf("AMF termination has unresolved UE policy cleanup (%v); "+
+			"deregistering from NRF anyway", policyErr)
 	}
-	// deregister with NRF
-	problemDetails, err_deg := a.Consumer().SendDeregisterNFInstance()
+	problemDetails, err_deg := nrf.SendDeregisterNFInstance()
 	if problemDetails != nil {
 		logger.MainLog.Errorf("Deregister NF instance Failed Problem[%+v]", problemDetails)
 	} else if err_deg != nil {
@@ -376,7 +387,18 @@ func (a *AmfApp) shutdownUePolicy() error {
 	defer cancel()
 	err := a.uePolicy.Shutdown(ctx)
 	if err != nil {
-		logger.MainLog.Errorf("UE policy shutdown incomplete; retained owner records: %d", len(a.uePolicy.Status()))
+		records := a.uePolicy.Status()
+		logger.MainLog.Errorf("UE policy shutdown incomplete; retained owner records: %d", len(records))
+		for _, status := range records {
+			state := status.Association.State
+			if state == amf_context.UePolicyIdle || state == amf_context.UePolicyClosed {
+				continue
+			}
+			logger.MainLog.WithField(logger.FieldSupi, status.Supi).Errorf(
+				"UE policy record unresolved at shutdown: state=%s association=%q pcf=%q lastErr=%v",
+				uepolicy.StateName(state), status.Association.Association.URI, status.Association.PCF.NFInstanceID,
+				status.LastError)
+		}
 	} else {
 		a.Context().SetUePolicyRegistrationObserver(nil)
 	}

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -308,13 +309,18 @@ func TestUePolicyCoordinatorCreateOutcomes(t *testing.T) {
 					require.Equal(t, amf_context.UePolicyIdle, status.Association.State)
 				case amf_context.UePolicyCreateUncertain:
 					require.Equal(t, amf_context.UePolicyCreateUnknown, status.Association.State)
+					require.True(t, status.RetryPending, "an uncertain create is reconciled after a backoff")
 					require.NoError(t, c.Observe(ue, testSUPI, event(2, true)))
 					synctest.Wait()
-					assertCounts(t, api, 1, 1, 0)
+					assertCounts(t, api, 1, 1, 0) // a new event does not bypass the backoff
 					ctx, cancel := context.WithTimeout(t.Context(), testBudget)
 					defer cancel()
+					// Shutdown replays the identical request once; it stays uncertain.
 					require.ErrorIs(t, c.Shutdown(ctx), ErrUnresolved)
 					require.Equal(t, amf_context.UePolicyCreateUnknown, statusFor(t, c, ue).Association.State)
+					require.True(t, statusFor(t, c, ue).Exhausted)
+					assertCounts(t, api, 1, 2, 0)
+					return
 				}
 				assertCounts(t, api, 1, 1, 0)
 			})
@@ -417,13 +423,55 @@ func TestUePolicyCoordinatorDeleteFailureRetainsBarrier(t *testing.T) {
 	})
 }
 
-func TestUePolicyCoordinatorUnknownBlocksReplacement(t *testing.T) {
+func uncertainCreate() consumer.UePolicyCreateResponse {
+	return consumer.UePolicyCreateResponse{Result: amf_context.UePolicyCreateResult{
+		Outcome: amf_context.UePolicyCreateUncertain,
+	}, Err: context.DeadlineExceeded}
+}
+
+// The old owner's uncertain Create is resolved before the new owner creates:
+// retirement replays the identical request once, the reference PCF answers with
+// the (existing or new) association, and the retired owner deletes it.
+func TestUePolicyCoordinatorUnknownReconciledBeforeReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
 		api := &fakeConsumer{create: func(context.Context, models.Pcf_UEPolCtrl_PolicyAssociationRequest,
 		) consumer.UePolicyCreateResponse {
-			return consumer.UePolicyCreateResponse{Result: amf_context.UePolicyCreateResult{
-				Outcome: amf_context.UePolicyCreateUncertain,
-			}, Err: context.DeadlineExceeded}
+			if calls.Add(1) == 1 {
+				return uncertainCreate()
+			}
+			return succeeded(nil)
+		}}
+		c, amf, old := fixture(t, api, Options{})
+		require.NoError(t, c.Observe(old, testSUPI, event(1, true)))
+		synctest.Wait()
+		require.Equal(t, amf_context.UePolicyCreateUnknown, statusFor(t, c, old).Association.State)
+		require.ErrorIs(t, c.RetryCleanup(old), ErrEvent)
+		newer := &amf_context.AmfUe{}
+		amf.AddAmfUeToUePool(newer, testSUPI)
+		require.NoError(t, c.Observe(newer, testSUPI, event(1, true)))
+		synctest.Wait()
+		require.Equal(t, amf_context.UePolicyClosed, old.UePolicyAssociationSnapshot().State)
+		require.Equal(t, amf_context.UePolicyActive, newer.UePolicyAssociationSnapshot().State)
+		assertCounts(t, api, 2, 3, 1)
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		require.Equal(t, api.creates[0], api.creates[1], "the replay is the identical request")
+		require.Equal(t, testRef, api.deletes[0])
+	})
+}
+
+// If the PCF never answers, the old owner gives up after 1+len(RetryBackoff)
+// attempts and then no longer blocks the SUPI.
+func TestUePolicyCoordinatorUnknownExhaustedDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		api := &fakeConsumer{create: func(context.Context, models.Pcf_UEPolCtrl_PolicyAssociationRequest,
+		) consumer.UePolicyCreateResponse {
+			if calls.Add(1) <= int32(1+len(DefaultRetryBackoff)) {
+				return uncertainCreate()
+			}
+			return succeeded(nil)
 		}}
 		c, amf, old := fixture(t, api, Options{})
 		require.NoError(t, c.Observe(old, testSUPI, event(1, true)))
@@ -432,10 +480,16 @@ func TestUePolicyCoordinatorUnknownBlocksReplacement(t *testing.T) {
 		amf.AddAmfUeToUePool(newer, testSUPI)
 		require.NoError(t, c.Observe(newer, testSUPI, event(1, true)))
 		synctest.Wait()
-		assertCounts(t, api, 1, 1, 0)
-		require.Equal(t, amf_context.UePolicyCreateUnknown, statusFor(t, c, old).Association.State)
-		require.Equal(t, amf_context.UePolicyIdle, newer.UePolicyAssociationSnapshot().State)
-		require.ErrorIs(t, c.RetryCleanup(old), ErrEvent)
+		require.Equal(t, amf_context.UePolicyIdle, newer.UePolicyAssociationSnapshot().State, "blocked while reconciling")
+		assertCounts(t, api, 1, 2, 0)
+		time.Sleep(10 * time.Second) // 2s + 4s backoff, virtual time
+		synctest.Wait()
+		status := statusFor(t, c, old)
+		require.Equal(t, amf_context.UePolicyCreateUnknown, status.Association.State)
+		require.True(t, status.Exhausted)
+		require.True(t, status.NeedReconcile)
+		require.Equal(t, amf_context.UePolicyActive, newer.UePolicyAssociationSnapshot().State)
+		assertCounts(t, api, 2, 1+len(DefaultRetryBackoff)+1, 0)
 	})
 }
 
@@ -513,7 +567,10 @@ func TestUePolicyCoordinatorBudgetsAndNoLocksAcrossIO(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				api := &fakeConsumer{}
-				c, amf, ue := fixture(t, api, Options{PipelineTimeout: testBudget, CleanupTimeout: testBudget})
+				// Automatic retries are covered elsewhere; keep one attempt per phase here.
+				c, amf, ue := fixture(t, api, Options{
+					PipelineTimeout: testBudget, CleanupTimeout: testBudget, RetryBackoff: []time.Duration{},
+				})
 				probe := func(ctx context.Context) {
 					// This would deadlock if a UE lock, association lock, or owner gate covered I/O.
 					require.True(t, ue.Lock.TryLock())
@@ -569,6 +626,10 @@ func TestUePolicyCoordinatorBudgetsAndNoLocksAcrossIO(t *testing.T) {
 				require.False(t, statusFor(t, c, ue).Running)
 				if phase == testCreate {
 					require.Equal(t, amf_context.UePolicyCreateUnknown, ue.UePolicyAssociationSnapshot().State)
+					// Shutdown retires the owner and replays the request once; let it succeed.
+					api.mu.Lock()
+					api.create = nil
+					api.mu.Unlock()
 				}
 			})
 		})
@@ -610,7 +671,10 @@ func TestUePolicyCoordinatorConcurrentDuplicates(t *testing.T) {
 	})
 }
 
-func TestUePolicyCoordinatorCancellationAndNoAutomaticRetry(t *testing.T) {
+// Canceling an in-flight Create (owner retired) leaves its outcome unknown. It is
+// not retried at once; after the first backoff the identical request is replayed
+// and, because the owner retired, the association it reports is deleted.
+func TestUePolicyCoordinatorCancellationThenReconcile(t *testing.T) {
 	for _, phase := range []string{testDiscovery, testCreate} {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -645,10 +709,17 @@ func TestUePolicyCoordinatorCancellationAndNoAutomaticRetry(t *testing.T) {
 				if phase == testDiscovery {
 					require.Equal(t, amf_context.UePolicyClosed, state)
 					assertCounts(t, api, 1, 0, 0)
-				} else {
-					require.Equal(t, amf_context.UePolicyCreateUnknown, state)
-					assertCounts(t, api, 1, 1, 0)
+					return
 				}
+				require.Equal(t, amf_context.UePolicyCreateUnknown, state)
+				assertCounts(t, api, 1, 1, 0)
+				api.mu.Lock()
+				api.create = nil
+				api.mu.Unlock()
+				time.Sleep(DefaultRetryBackoff[0] + time.Millisecond)
+				synctest.Wait()
+				require.Equal(t, amf_context.UePolicyClosed, ue.UePolicyAssociationSnapshot().State)
+				assertCounts(t, api, 1, 2, 1)
 			})
 		})
 	}
@@ -809,7 +880,13 @@ func TestUePolicyCoordinatorValidation(t *testing.T) {
 	require.ErrorIs(t, err, ErrEvent)
 	_, err = New(&amf_context.AMFContext{}, cfg, nil, Options{})
 	require.ErrorIs(t, err, ErrEvent)
-	for _, options := range []Options{{Workers: -1}, {QueueSize: -1}, {PipelineTimeout: -1}, {CleanupTimeout: -1}} {
+	for _, options := range []Options{
+		{Workers: -1},
+		{QueueSize: -1},
+		{PipelineTimeout: -1},
+		{CleanupTimeout: -1},
+		{RetryBackoff: []time.Duration{time.Second, 0}},
+	} {
 		_, err = New(&amf_context.AMFContext{}, cfg, &fakeConsumer{}, options)
 		require.ErrorIs(t, err, ErrEvent)
 	}
@@ -830,33 +907,61 @@ func TestUePolicyCoordinatorValidation(t *testing.T) {
 	})
 }
 
-func TestUePolicyCoordinatorAssociationExistsIsNotAbsence(t *testing.T) {
+func associationExists() consumer.UePolicyCreateResponse {
+	return consumer.UePolicyCreateResponse{
+		Result:     amf_context.UePolicyCreateResult{Outcome: amf_context.UePolicyCreateFailed},
+		StatusCode: 409, Problem: &models.ProblemDetails{Cause: "ASSOCIATION_EXISTS"},
+	}
+}
+
+// 409 ASSOCIATION_EXISTS is a definite rejection of this POST, not proof that no
+// association exists: no resource ref is invented and nothing is deleted. The
+// Create is retried a bounded number of times, a new registration procedure
+// starts a new bounded episode, and the SUPI is never blocked for a new owner.
+func TestUePolicyCoordinatorAssociationExistsBoundedRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api := &fakeConsumer{create: func(context.Context, models.Pcf_UEPolCtrl_PolicyAssociationRequest,
 		) consumer.UePolicyCreateResponse {
-			return consumer.UePolicyCreateResponse{
-				Result:     amf_context.UePolicyCreateResult{Outcome: amf_context.UePolicyCreateFailed},
-				StatusCode: 409, Problem: &models.ProblemDetails{Cause: "ASSOCIATION_EXISTS"},
-			}
+			return associationExists()
 		}}
 		c, amf, old := fixture(t, api, Options{})
 		require.NoError(t, c.Observe(old, testSUPI, event(1, true)))
 		synctest.Wait()
-		require.Equal(t, amf_context.UePolicyIdle, old.UePolicyAssociationSnapshot().State)
-		require.NoError(t, c.Observe(old, testSUPI, event(2, true)))
-		synctest.Wait()
 		status := statusFor(t, c, old)
+		require.Equal(t, amf_context.UePolicyIdle, status.Association.State)
+		require.Empty(t, status.Association.Association)
 		require.True(t, status.AssociationConflict)
 		require.True(t, status.NeedReconcile)
+		require.True(t, status.RetryPending)
+		require.NoError(t, c.Observe(old, testSUPI, event(2, true)))
+		synctest.Wait()
+		assertCounts(t, api, 1, 1, 0) // the same registration does not bypass the backoff
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		status = statusFor(t, c, old)
+		require.True(t, status.Exhausted)
+		require.False(t, status.RetryPending)
+		n := 1 + len(DefaultRetryBackoff) // each retry is a new Create with its own discovery
+		assertCounts(t, api, n, n, 0)
+		renewed := event(3, true)
+		renewed.RegistrationRevision = 2
+		require.NoError(t, c.Observe(old, testSUPI, renewed))
+		synctest.Wait()
+		assertCounts(t, api, n+1, n+1, 0)
 		newer := &amf_context.AmfUe{}
 		amf.AddAmfUeToUePool(newer, testSUPI)
+		api.mu.Lock()
+		api.create = nil
+		api.mu.Unlock()
 		require.NoError(t, c.Observe(newer, testSUPI, event(1, true)))
 		synctest.Wait()
-		assertCounts(t, api, 1, 1, 0)
+		require.Equal(t, amf_context.UePolicyActive, newer.UePolicyAssociationSnapshot().State)
+		assertCounts(t, api, n+2, n+2, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), testBudget)
 		defer cancel()
-		require.ErrorIs(t, c.Shutdown(ctx), ErrUnresolved)
-		require.True(t, statusFor(t, c, old).NeedReconcile)
+		// A 409 is about a resource this AMF does not hold: not a shutdown liability.
+		require.NoError(t, c.Shutdown(ctx))
+		assertCounts(t, api, n+2, n+2, 1)
 	})
 }
 
@@ -896,16 +1001,17 @@ func waitCoordinatorIdle(ctx context.Context, c *Coordinator) error {
 
 func TestUePolicyCoordinatorAtomicConflictCompletion(t *testing.T) {
 	entered, reply := make(chan struct{}), make(chan struct{})
+	var first sync.Once
 	api := &fakeConsumer{create: func(context.Context, models.Pcf_UEPolCtrl_PolicyAssociationRequest,
 	) consumer.UePolicyCreateResponse {
-		close(entered)
-		wait(t, reply)
-		return consumer.UePolicyCreateResponse{
-			Result:     amf_context.UePolicyCreateResult{Outcome: amf_context.UePolicyCreateFailed},
-			StatusCode: 409, Problem: &models.ProblemDetails{Cause: "ASSOCIATION_EXISTS"},
-		}
+		first.Do(func() {
+			close(entered)
+			wait(t, reply)
+		})
+		return associationExists()
 	}}
-	c, amf, old := fixture(t, api, Options{Workers: 2})
+	// Real time: keep the automatic retry far away from the assertions.
+	c, amf, old := fixture(t, api, Options{Workers: 2, RetryBackoff: []time.Duration{time.Hour}})
 	ctx, cancel := context.WithTimeout(t.Context(), 2*testBudget)
 	defer cancel()
 	require.NoError(t, c.Observe(old, testSUPI, event(1, true)))
@@ -925,10 +1031,16 @@ func TestUePolicyCoordinatorAtomicConflictCompletion(t *testing.T) {
 	wait(t, replaced)
 	require.NoError(t, c.Observe(newer, testSUPI, event(1, true)))
 	require.NoError(t, waitCoordinatorIdle(ctx, c))
-	require.True(t, statusFor(t, c, old).AssociationConflict)
-	require.True(t, statusFor(t, c, old).NeedReconcile)
+	// The retired 409 owner holds no resource and is released; the new owner is
+	// not quarantined by it and gets its own (here also conflicting) attempt.
+	for _, status := range c.Status() {
+		require.NotSame(t, old, status.Owner)
+	}
+	status := statusFor(t, c, newer)
+	require.True(t, status.AssociationConflict)
+	require.True(t, status.RetryPending)
 	require.Equal(t, amf_context.UePolicyIdle, newer.UePolicyAssociationSnapshot().State)
-	assertCounts(t, api, 1, 1, 0)
+	assertCounts(t, api, 2, 2, 0)
 }
 
 func TestUePolicyCoordinatorAtomicDeleteCompletion(t *testing.T) {
@@ -1093,6 +1205,13 @@ func TestUePolicyCoordinatorResetRetainsUnresolved(t *testing.T) {
 				synctest.Wait()
 				ctx, cancel := context.WithTimeout(t.Context(), testBudget)
 				defer cancel()
+				if resource == "conflict" {
+					// A 409 is about a PCF resource this AMF does not hold: after
+					// retirement it is not an unresolved cleanup liability.
+					require.NoError(t, c.Shutdown(ctx))
+					require.NoError(t, amf.Reset())
+					return
+				}
 				require.ErrorIs(t, c.Shutdown(ctx), ErrUnresolved)
 				before := ue.UePolicyAssociationSnapshot()
 				err := amf.Reset()
