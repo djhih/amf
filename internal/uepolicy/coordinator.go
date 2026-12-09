@@ -538,7 +538,7 @@ func (c *Coordinator) finishCreate(w *ownerWork, op amf_context.UePolicyOperatio
 // V17.11.0 Table 5.3.1-1 offers no lookup by SUPI (GET only by polAssoId), so
 // the only way to learn whether the first POST created a resource is to send
 // the identical request again. TS 29.500 V17.16.0 clause 5.2.8 warns that
-// retrying a non-idempotent request has unspecified behaviour unless the API
+// retrying a non-idempotent request has unspecified behavior unless the API
 // provides reconciliation, and requires "The number of retry shall be
 // limited": the replay runs only after a backoff and within the retry budget.
 // It relies on the reference PCF (AllenHung123/pcf 84be849), which returns the

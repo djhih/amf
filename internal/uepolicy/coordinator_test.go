@@ -671,7 +671,7 @@ func TestUePolicyCoordinatorConcurrentDuplicates(t *testing.T) {
 	})
 }
 
-// Cancelling an in-flight Create (owner retired) leaves its outcome unknown. It is
+// Canceling an in-flight Create (owner retired) leaves its outcome unknown. It is
 // not retried at once; after the first backoff the identical request is replayed
 // and, because the owner retired, the association it reports is deleted.
 func TestUePolicyCoordinatorCancellationThenReconcile(t *testing.T) {
@@ -881,7 +881,10 @@ func TestUePolicyCoordinatorValidation(t *testing.T) {
 	_, err = New(&amf_context.AMFContext{}, cfg, nil, Options{})
 	require.ErrorIs(t, err, ErrEvent)
 	for _, options := range []Options{
-		{Workers: -1}, {QueueSize: -1}, {PipelineTimeout: -1}, {CleanupTimeout: -1},
+		{Workers: -1},
+		{QueueSize: -1},
+		{PipelineTimeout: -1},
+		{CleanupTimeout: -1},
 		{RetryBackoff: []time.Duration{time.Second, 0}},
 	} {
 		_, err = New(&amf_context.AMFContext{}, cfg, &fakeConsumer{}, options)

@@ -107,7 +107,10 @@ func recoveryCoordinator(t *testing.T, api uepolicy.Consumer) (*context.AMFConte
 	t.Cleanup(func() {
 		ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), integrationBudget)
 		defer cancel()
-		_ = c.Shutdown(ctx) // the tests check the result themselves where it matters
+		if shutdownErr := c.Shutdown(ctx); shutdownErr != nil {
+			// The tests check the Shutdown result themselves where it matters.
+			t.Logf("cleanup: coordinator Shutdown: %v", shutdownErr)
+		}
 		local.SetUePolicyRegistrationObserver(nil)
 		self.T3550Cfg, self.ServedGuamiList, self.SupportTaiLists = savedTimer, savedGuami, savedTai
 		factory.AmfConfig = savedConfig
