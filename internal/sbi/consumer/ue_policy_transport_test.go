@@ -389,8 +389,7 @@ func TestUePolicyTransportPriorKnowledgeNoPanic(t *testing.T) {
 		bytes.NewReader([]byte(`{}`)))
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/json")
-	var response *http.Response
-	require.NotPanics(t, func() { response, err = transport.RoundTrip(request) })
+	response, err := roundTripNoPanic(t, transport, request)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusCreated, response.StatusCode)
 	require.Equal(t, 2, response.ProtoMajor)
@@ -405,6 +404,20 @@ func TestUePolicyTransportPriorKnowledgeNoPanic(t *testing.T) {
 	require.Equal(t, http.MethodPost, r.method)
 	require.Equal(t, uePolicyTestCollection, r.path)
 	require.JSONEq(t, `{}`, string(r.body))
+}
+
+// roundTripNoPanic sends request once and turns a panic inside the transport
+// into a test failure instead of crashing the test binary. It returns the
+// response directly (not through a closure) so that the caller owns and closes
+// the body.
+func roundTripNoPanic(t *testing.T, rt http.RoundTripper, request *http.Request) (*http.Response, error) {
+	t.Helper()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			t.Fatalf("RoundTrip panicked: %v", recovered)
+		}
+	}()
+	return rt.RoundTrip(request)
 }
 
 func TestUePolicyHTTP2TransportSettings(t *testing.T) {
